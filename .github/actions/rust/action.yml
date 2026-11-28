@@ -1,0 +1,46 @@
+name: Rust toolchain and build cache
+description: >-
+  Install the toolchain pinned in rust-toolchain.toml (minimal profile) and
+  restore the cargo registry plus target dir, including incremental state, from
+  the newest cache of the given kind. Saving is left to one job per kind.
+
+inputs:
+  kind:
+    description: Cache namespace, one per distinct set of build artifacts (e.g. test, lint).
+    required: true
+
+outputs:
+  cache-key:
+    description: Exact key to save this kind's cache under for the current commit.
+    value: ${{ steps.key.outputs.key }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install toolchain
+      shell: bash
+      run: |
+        rustup set profile minimal
+        rustup toolchain install --no-self-update
+        rustc --version
+
+    - name: Compute cache key
+      id: key
+      shell: bash
+      run: |
+        prefix="cargo-${{ inputs.kind }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}"
+        echo "prefix=${prefix}-" >> "$GITHUB_OUTPUT"
+        echo "key=${prefix}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore cargo cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index/
+          ~/.cargo/registry/cache/
+          ~/.cargo/git/db/
+          target/
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: |
+          ${{ steps.key.outputs.prefix }}
+          cargo-${{ inputs.kind }}-

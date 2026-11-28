@@ -13,12 +13,38 @@ fn setup_test_env() -> TempDir {
     let _ = env_logger::try_init();
 
     let temp_dir = TempDir::new().unwrap();
+    seed_assets(&temp_dir.path().join("assets"));
     env::set_var("MEDA_ASSET_DIR", temp_dir.path().join("assets"));
     env::set_var("MEDA_VM_DIR", temp_dir.path().join("vms"));
     env::set_var("MEDA_CPUS", "1");
     env::set_var("MEDA_MEM", "512M");
     env::set_var("MEDA_DISK_SIZE", "3G"); // Reduced from 5G to save space in CI
     temp_dir
+}
+
+// When MEDA_TEST_SEED_ASSETS points at an already bootstrapped asset dir
+// (base image + pinned binaries), hardlink its files into this test's fresh
+// asset dir so the test skips the base image download and conversion. Every
+// test still gets its own asset dir; meda only reads the base image and
+// replaces binaries by rename, so the seed files are never modified.
+fn seed_assets(asset_dir: &std::path::Path) {
+    let Some(seed) = env::var("MEDA_TEST_SEED_ASSETS")
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    std::fs::create_dir_all(asset_dir).unwrap();
+    for entry in std::fs::read_dir(&seed).expect("MEDA_TEST_SEED_ASSETS is not readable") {
+        let entry = entry.unwrap();
+        if !entry.file_type().unwrap().is_file() {
+            continue;
+        }
+        let dest = asset_dir.join(entry.file_name());
+        if std::fs::hard_link(entry.path(), &dest).is_err() {
+            std::fs::copy(entry.path(), &dest).unwrap();
+        }
+    }
 }
 
 fn cleanup_test_env() {
@@ -139,39 +165,6 @@ fn debug_test_failure(test_name: &str) {
     }
 
     eprintln!("=== END DEBUG INFO ===\n");
-}
-
-// Helper function to wait for SSH connectivity with retry
-fn wait_for_ssh_connectivity(ip: &str) -> bool {
-    info!("🔌 Waiting for SSH connectivity to {}", ip);
-
-    let ssh_check = || {
-        if test_ssh_connectivity(ip) {
-            Ok(())
-        } else {
-            Err("SSH not ready yet")
-        }
-    };
-
-    let result = ssh_check
-        .retry(
-            &ExponentialBuilder::default()
-                .with_min_delay(Duration::from_secs(2)) // Start with 2s
-                .with_max_delay(Duration::from_secs(10)) // Max 10s between retries
-                .with_max_times(15), // Try up to 15 times (total ~3 minutes)
-        )
-        .call();
-
-    match result {
-        Ok(()) => {
-            info!("✅ SSH connectivity established to {}", ip);
-            true
-        }
-        Err(_) => {
-            warn!("❌ SSH connectivity failed to {} after retries", ip);
-            false
-        }
-    }
 }
 
 // Helper function to wait for VM to boot and be ready
@@ -768,8 +761,16 @@ fn test_cli_vm_ssh_with_port_forward() {
             .success()
             .stdout(predicate::str::contains("success\": true"));
 
-        // 4. Wait for VM to be ready and test SSH via port forward
-        if wait_for_ssh_connectivity("localhost") {
+        // 4. Wait for the VM's sshd, then test SSH via the forwarded port
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+        cmd.args(["get", "ssh-port-test-vm", "--json"]);
+        let output = cmd.assert().success();
+        let stdout = std::str::from_utf8(&output.get_output().stdout).unwrap();
+        let ip = serde_json::from_str::<serde_json::Value>(stdout)
+            .ok()
+            .and_then(|v| v.get("ip").and_then(|ip| ip.as_str()).map(String::from))
+            .filter(|ip| ip != "N/A");
+        if ip.as_deref().is_some_and(wait_for_vm_ready) {
             // 5. Test SSH via port forward
             test_ssh_connection_via_port("localhost", 2222);
         } else {

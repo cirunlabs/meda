@@ -4,60 +4,19 @@ This document describes the CI/CD pipeline setup for the Meda project using GitH
 
 ## Workflows
 
-### 1. Build and Test (`rust.yml`)
+### 1. CI (`ci.yml`)
 
-Runs on every push and pull request to the `main` branch.
+Runs on every push and pull request to `main`. All jobs run in parallel.
 
-**Jobs:**
-- **Check**: Fast compilation check using `cargo check`
-- **Build**: Builds both debug and release versions
-- **Test**: Runs unit and integration tests with proper VM dependencies
+- **Lint and Format**: `rustfmt`, Clippy (`-D warnings`), docs build, trailing whitespace, LF line endings.
+- **Unit Tests**: `cargo test --bins`.
+- **Integration (matrix)**: the integration tests split into groups (`basic`, `vm-creation`, `vm-ssh`, `vm-ssh-port-forward`, `vm-ssh-userdata`, `vm-image`), one runner each, with KVM.
+  A bootstrapped asset dir (Ubuntu base image, cloud-hypervisor, firmware, ORAS) is cached and shared with every test through `MEDA_TEST_SEED_ASSETS`, so tests do not re-download the base image.
+- **Advisories and Spelling**: `cargo audit`, `cargo machete`, secret grep, aspell. Informational, never fails.
 
-**Features:**
-- Rust dependency caching for faster builds
-- System dependency installation (qemu-utils, genisoimage, etc.)
-- KVM access configuration for VM testing
-- Separate unit and integration test execution
+### 2. goreleaser (`release.yml`)
 
-### 2. Lint and Format (`lint.yml`)
-
-Comprehensive code quality checks that run on every push and pull request.
-
-**Jobs:**
-
-#### Code Quality Checks (`lint`)
-- **Clippy linting**: All warnings treated as errors (`-D warnings`)
-- **Documentation**: Verifies all docs build correctly
-- **Security audit**: Checks for known vulnerabilities using `cargo audit`
-- **Dependency analysis**: Identifies unused dependencies with `cargo machete`
-- **TODO/FIXME tracking**: Reports untracked TODO comments
-
-#### Formatting Check (`format-check`)
-- **Rust formatting**: Enforces consistent code style with `rustfmt`
-- **Trailing whitespace**: Detects and fails on trailing whitespace
-- **Line endings**: Ensures proper Unix line endings (LF) and valid text encoding
-  - Accepts ASCII text, UTF-8 text, and files detected as "C source, ASCII text"
-  - Rejects Windows line endings (CRLF) and binary content
-
-#### Spell Check (`spell-check`)
-- **Comment spelling**: Checks spelling in Rust code comments
-- **Documentation spelling**: Checks spelling in Markdown files
-- **Non-blocking**: Reports issues but doesn't fail the build
-
-#### Security Checks (`security`)
-- **Security audit**: Comprehensive dependency vulnerability scanning
-- **Secret detection**: Scans for potential hardcoded secrets
-- **Non-blocking warnings**: Reports concerns without failing builds
-
-#### Code Coverage (`code-coverage`)
-- **Coverage generation**: Uses `cargo tarpaulin` for coverage reports
-- **Codecov integration**: Uploads coverage reports (requires `CODECOV_TOKEN`)
-- **Optional**: Continues even if coverage generation fails
-
-#### Quality Summary (`summary`)
-- **Summary report**: Provides consolidated status of all quality checks
-- **GitHub Step Summary**: Displays results in PR interface
-- **Failure conditions**: Fails only on critical issues (lint/format)
+Real release on tag pushes. Snapshot cross-compile (x86_64 + aarch64) on branch pushes and PRs only when release or build configuration changes.
 
 ## Configuration
 
@@ -65,10 +24,7 @@ Comprehensive code quality checks that run on every push and pull request.
 - `CODECOV_TOKEN`: For code coverage reporting to Codecov
 
 ### Cache Strategy
-The workflows use GitHub Actions cache to speed up builds:
-- Separate cache keys for different job types (check, build, test, lint)
-- Includes Cargo registry, git dependencies, and target directory
-- Fallback cache keys for partial matches
+`.github/actions/rust` installs the pinned toolchain (minimal profile) and restores the cargo registry and `target/` (including incremental state) from the newest cache of its kind (`test` or `lint`). Pushes to `main` save a fresh cache per commit from the Unit Tests and Lint jobs.
 
 ## Code Quality Standards
 

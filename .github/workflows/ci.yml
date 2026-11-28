@@ -1,0 +1,259 @@
+name: CI
+
+# Every job runs in parallel; none waits on another. Each restores a cargo
+# cache (registry + target dir including incremental state) from the newest
+# main commit, so a push only recompiles the meda crate itself.
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_call:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Lint and Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: rust
+        uses: ./.github/actions/rust
+        with:
+          kind: lint
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Clippy (all warnings as errors)
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Documentation builds
+        run: cargo doc --no-deps --document-private-items
+
+      - name: No trailing whitespace
+        run: |
+          if grep -rn '[[:space:]]$' src/ tests/; then
+            echo "Found trailing whitespace!"
+            exit 1
+          fi
+
+      - name: Text files with LF line endings
+        run: |
+          if find src tests -name '*.rs' -print0 | xargs -0 file | grep -E -v '(ASCII text|UTF-8 Unicode text|Unicode text, UTF-8 text|C source, ASCII text)$'; then
+            echo "Found non-text Rust files!"
+            exit 1
+          fi
+          if grep -rl $'\r$' src/ tests/; then
+            echo "Found Windows line endings (CRLF)!"
+            exit 1
+          fi
+
+      - name: Save cargo cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.rust.outputs.cache-key }}
+
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - id: rust
+        uses: ./.github/actions/rust
+        with:
+          kind: test
+
+      # Build the integration test binary too, so the cache saved below
+      # holds everything the integration jobs compile.
+      - name: Build all test targets
+        run: cargo test --no-run --bins --tests
+
+      - name: Run unit tests
+        run: cargo test --bins
+
+      - name: Save cargo cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ steps.rust.outputs.cache-key }}
+
+  integration:
+    name: Integration (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: basic
+            seed: false
+            tests: >-
+              test_cli_help test_cli_list_empty test_cli_images_empty
+              test_cli_get_nonexistent_vm test_cli_start_nonexistent_vm
+              test_cli_stop_nonexistent_vm test_cli_delete_nonexistent_vm
+              test_cli_port_forward_nonexistent_vm test_cli_rmi_nonexistent_image
+              test_cli_prune_empty test_cli_pull_nonexistent_image
+              test_cli_push_nonexistent_image test_cli_run_nonexistent_image
+              test_cli_invalid_commands test_cli_json_flag_consistency
+              test_cli_json_output_format
+          - group: vm-creation
+            seed: true
+            tests: >-
+              test_cli_create_vm_success test_cli_create_image_success
+              test_cli_create_with_force_flag test_cli_create_with_user_data
+              test_cli_complete_vm_workflow test_cli_complete_image_workflow
+          - group: vm-ssh
+            seed: true
+            tests: test_cli_vm_ssh_connectivity
+          - group: vm-ssh-port-forward
+            seed: true
+            tests: test_cli_vm_ssh_with_port_forward
+          - group: vm-ssh-userdata
+            seed: true
+            tests: test_cli_vm_ssh_custom_userdata
+          - group: vm-image
+            seed: true
+            tests: test_cli_run_image_ssh test_cli_vm_to_image_resource_preservation
+    env:
+      RUST_LOG: meda=info,integration_tests=info
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # apt runs while the toolchain installs and cargo builds; a later step
+      # waits for it and prints its log.
+      - name: Install system packages (background)
+        run: |
+          nohup bash -c '
+            { sudo apt-get update -qq &&
+              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+                qemu-utils genisoimage iptables jq sshpass; } > "$RUNNER_TEMP/apt.log" 2>&1
+            echo $? > "$RUNNER_TEMP/apt.exit"
+          ' > /dev/null 2>&1 &
+
+      - uses: ./.github/actions/rust
+        with:
+          kind: test
+
+      - name: Build
+        run: cargo test --test integration_tests --no-run
+
+      - name: Wait for system packages
+        run: |
+          until [ -f "$RUNNER_TEMP/apt.exit" ]; do sleep 1; done
+          cat "$RUNNER_TEMP/apt.log"
+          exit "$(cat "$RUNNER_TEMP/apt.exit")"
+
+      - name: Give the runner user rw access to /dev/kvm
+        run: sudo setfacl -m u:${USER}:rw /dev/kvm
+
+      # One bootstrapped asset dir (Ubuntu base image + pinned hypervisor and
+      # ORAS binaries) shared by every test via MEDA_TEST_SEED_ASSETS. The base
+      # image URL is a moving "current" link, so the key rotates monthly.
+      - name: Asset cache key
+        if: matrix.seed
+        id: assets-key
+        run: |
+          echo "SEED_DIR=$RUNNER_TEMP/meda-seed" >> "$GITHUB_ENV"
+          echo "key=meda-assets-3G-${{ hashFiles('src/config.rs') }}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore VM assets
+        if: matrix.seed
+        id: assets
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SEED_DIR }}
+          key: ${{ steps.assets-key.outputs.key }}
+
+      - name: Bootstrap VM assets
+        if: matrix.seed && steps.assets.outputs.cache-hit != 'true'
+        env:
+          MEDA_ASSET_DIR: ${{ env.SEED_DIR }}
+          MEDA_VM_DIR: ${{ runner.temp }}/seed-vms
+          MEDA_DISK_SIZE: 3G
+        run: |
+          target/debug/meda create seed-vm --json
+          target/debug/meda delete seed-vm --json
+          ls -la "$SEED_DIR"
+
+      - name: Run integration tests (${{ matrix.group }})
+        env:
+          MEDA_TEST_SEED_ASSETS: ${{ matrix.seed && env.SEED_DIR || '' }}
+        run: cargo test --test integration_tests -- ${{ matrix.tests }} --nocapture
+
+      - name: Debug on test failure
+        if: failure()
+        run: |
+          df -h
+          free -h
+          ps aux | grep -E "(cloud-hypervisor|qemu|meda)" || true
+          ip addr show
+          sudo iptables -L -n -v || true
+          find /tmp -name "ch.log" -type f 2>/dev/null | while read -r logfile; do
+            echo "=== $logfile ==="
+            tail -50 "$logfile" || true
+          done
+
+  # Informational only, as before: these never fail the build.
+  advisories:
+    name: Advisories and Spelling
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: cargo-audit@0.22.2,cargo-machete@0.9.2
+
+      # Called as plain binaries, not `cargo <sub>`, so rustup doesn't
+      # install the pinned toolchain just to dispatch them.
+      - name: Security advisories
+        run: cargo-audit audit || echo "cargo audit reported issues (informational)"
+
+      - name: Unused dependencies
+        run: cargo-machete || echo "cargo machete reported issues (informational)"
+
+      - name: Potential hardcoded secrets
+        run: |
+          if grep -r -i "password\|secret\|token\|key" src/ --include="*.rs" | \
+             grep -v "// " | grep -v "/\*" | grep -v "\*/" | \
+             grep -E "(=|:)[[:space:]]*[\"'][^\"']{8,}[\"']"; then
+            echo "WARNING: Found potential hardcoded secrets!"
+          else
+            echo "No obvious hardcoded secrets found"
+          fi
+
+      - name: Spelling
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends aspell aspell-en > /dev/null 2>&1 \
+            || { sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends aspell aspell-en; }
+          echo "Potential typos in Rust comments:"
+          find src/ -name "*.rs" -exec grep -h '//\|/\*\|\*' {} \; | \
+            sed 's|^[[:space:]]*//[[:space:]]*||g; s|^[[:space:]]*\*[[:space:]]*||g; s|/\*||g; s|\*/||g' | \
+            grep -v '^\s*$' | aspell list --lang=en_US --mode=html | sort -u || true
+          echo "Potential typos in Markdown:"
+          find . -name "*.md" -not -path "./target/*" -print0 | xargs -0 cat | \
+            aspell list --lang=en_US --mode=html | sort -u || true
