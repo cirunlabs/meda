@@ -163,12 +163,11 @@ jobs:
         if: matrix.seed
         id: assets-key
         run: |
-          # Seed and per-test VM dirs live in RAM: unpacking the 3 GB base
-          # image to disk took ~10 s. Same filesystem, so tests can hardlink.
+          # The seed (and the per-test asset dirs tests hardlink next to it)
+          # live in RAM: unpacking the 3 GB base image to disk took ~10 s.
+          # VM dirs stay on disk: cloud-hypervisor snapshots fail on tmpfs.
           sudo mount -o remount,size=12G /dev/shm
-          mkdir -p /dev/shm/tmp
           echo "SEED_DIR=/dev/shm/meda-seed" >> "$GITHUB_ENV"
-          echo "TMPDIR=/dev/shm/tmp" >> "$GITHUB_ENV"
           echo "key=meda-assets-shm-3G-${{ hashFiles('src/config.rs') }}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
 
       - name: Restore VM assets

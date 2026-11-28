@@ -12,8 +12,8 @@ fn setup_test_env() -> TempDir {
     let _ = env_logger::try_init();
 
     let temp_dir = TempDir::new().unwrap();
-    seed_assets(&temp_dir.path().join("assets"));
-    env::set_var("MEDA_ASSET_DIR", temp_dir.path().join("assets"));
+    let asset_dir = seed_assets(&temp_dir).unwrap_or_else(|| temp_dir.path().join("assets"));
+    env::set_var("MEDA_ASSET_DIR", asset_dir);
     env::set_var("MEDA_VM_DIR", temp_dir.path().join("vms"));
     env::set_var("MEDA_CPUS", "1");
     env::set_var("MEDA_MEM", "512M");
@@ -22,18 +22,25 @@ fn setup_test_env() -> TempDir {
 }
 
 // When MEDA_TEST_SEED_ASSETS points at an already bootstrapped asset dir
-// (base image + pinned binaries), hardlink its files into this test's fresh
-// asset dir so the test skips the base image download and conversion. Every
-// test still gets its own asset dir; meda only reads the base image and
-// replaces binaries by rename, so the seed files are never modified.
-fn seed_assets(asset_dir: &std::path::Path) {
-    let Some(seed) = env::var("MEDA_TEST_SEED_ASSETS")
+// (base image + pinned binaries), give this test a fresh asset dir next to
+// the seed and hardlink the seed's files into it, so the test skips the base
+// image download and conversion. Next to the seed means same filesystem
+// (hardlinks work) even when the seed lives on tmpfs and VM dirs do not.
+// meda only reads the base image and replaces binaries by rename, so the
+// seed files are never modified. cleanup_test_artifacts removes the dir.
+fn seed_assets(temp_dir: &TempDir) -> Option<std::path::PathBuf> {
+    let seed = env::var("MEDA_TEST_SEED_ASSETS")
         .ok()
         .filter(|s| !s.is_empty())
-    else {
-        return;
-    };
-    std::fs::create_dir_all(asset_dir).unwrap();
+        .map(std::path::PathBuf::from)?;
+    let parent = seed
+        .parent()
+        .expect("MEDA_TEST_SEED_ASSETS has no parent dir");
+    let asset_dir = parent.join(format!(
+        "assets{}",
+        temp_dir.path().file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::create_dir_all(&asset_dir).unwrap();
     for entry in std::fs::read_dir(&seed).expect("MEDA_TEST_SEED_ASSETS is not readable") {
         let entry = entry.unwrap();
         if !entry.file_type().unwrap().is_file() {
@@ -44,6 +51,7 @@ fn seed_assets(asset_dir: &std::path::Path) {
             std::fs::copy(entry.path(), &dest).unwrap();
         }
     }
+    Some(asset_dir)
 }
 
 fn cleanup_test_env() {
