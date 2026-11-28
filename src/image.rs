@@ -2079,20 +2079,7 @@ ssh_pwauth: true
 
     // Add network-config if it doesn't exist
     if !ci_dir.join("network-config").exists() {
-        let network_config = format!(
-            r#"version: 2
-ethernets:
-  ens4:
-    match:
-       macaddress: {}
-    addresses: [{}.2/24]
-    gateway4: {}.1
-    set-name: ens4
-    nameservers:
-      addresses: [8.8.8.8, 1.1.1.1]
-"#,
-            mac, subnet, subnet
-        );
+        let network_config = crate::network::guest_network_config(&mac, &subnet);
         crate::util::write_string_to_file(&ci_dir.join("network-config"), &network_config)?;
     }
 

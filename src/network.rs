@@ -293,6 +293,31 @@ iptables -w -C FORWARD -o {tap_name} -m conntrack --ctstate RELATED,ESTABLISHED 
     Ok(())
 }
 
+/// cloud-init network-config (netplan v2) for a guest NIC with a static
+/// IPv4 address on the VM's tap subnet.
+///
+/// Guest networking is IPv4-only: the tap never sends router
+/// advertisements. With IPv6 RA and link-local addressing left on,
+/// systemd-networkd-wait-online held boot for ~13 s waiting for IPv6
+/// configuration, and sshd starts only after it.
+pub fn guest_network_config(mac: &str, subnet: &str) -> String {
+    format!(
+        r#"version: 2
+ethernets:
+  ens4:
+    match:
+       macaddress: {mac}
+    addresses: [{subnet}.2/24]
+    gateway4: {subnet}.1
+    set-name: ens4
+    accept-ra: false
+    link-local: []
+    nameservers:
+      addresses: [8.8.8.8, 1.1.1.1]
+"#
+    )
+}
+
 /// The three nat-table rules behind one `host_port -> target:guest_port`
 /// forward, without the `-A`/`-D` verb so adding and removing share them:
 /// - PREROUTING DNAT for connections arriving from other machines;
