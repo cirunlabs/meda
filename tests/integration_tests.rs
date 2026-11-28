@@ -1340,6 +1340,15 @@ users:
     ssh_authorized_keys:
       - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7... # Placeholder key
 ssh_pwauth: true
+# CI runners are in Azure; Ubuntu's Azure mirror makes the apt-get update
+# that `packages` forces several times faster than archive.ubuntu.com.
+apt:
+  primary:
+    - arches: [default]
+      uri: http://azure.archive.ubuntu.com/ubuntu/
+  security:
+    - arches: [default]
+      uri: http://azure.archive.ubuntu.com/ubuntu/
 packages:
   - curl
   - htop
