@@ -293,6 +293,24 @@ iptables -w -C FORWARD -o {tap_name} -m conntrack --ctstate RELATED,ESTABLISHED 
     Ok(())
 }
 
+/// The three nat-table rules behind one `host_port -> target:guest_port`
+/// forward, without the `-A`/`-D` verb so adding and removing share them:
+/// - PREROUTING DNAT for connections arriving from other machines;
+/// - OUTPUT DNAT for connections made on the host itself (to 127.0.0.1 or
+///   any other local address), which never pass through PREROUTING;
+/// - POSTROUTING MASQUERADE so such packets leave with the outgoing
+///   interface's address instead of 127.0.0.1, which the VM cannot answer.
+fn port_forward_rules(target: &str, host_port: u16, guest_port: u16) -> [String; 3] {
+    [
+        format!("PREROUTING -p tcp --dport {host_port} -j DNAT --to-destination {target}:{guest_port}"),
+        format!("OUTPUT -p tcp -m addrtype --dst-type LOCAL --dport {host_port} -j DNAT --to-destination {target}:{guest_port}"),
+        format!("POSTROUTING -p tcp -s 127.0.0.0/8 -d {target} --dport {guest_port} -j MASQUERADE"),
+    ]
+}
+
+/// Forward `host_port` on every host address (including localhost) to
+/// `guest_port` on the VM, via the VM's host-routable IP (the netns side of
+/// its veth for netns VMs, the tap subnet's `.2` for legacy VMs).
 pub async fn port_forward(
     config: &Config,
     name: &str,
@@ -304,69 +322,74 @@ pub async fn port_forward(
     if !vm_dir.exists() {
         return Err(Error::VmNotFound(name.to_string()));
     }
-
-    let subnet_file = vm_dir.join("subnet");
-    if !subnet_file.exists() {
+    if !vm_dir.join("subnet").exists() {
         return Err(Error::NetworkConfigMissing(name.to_string()));
     }
 
-    let subnet = fs::read_to_string(subnet_file)?;
-    let subnet = subnet.trim();
-
-    // Remove any existing port forward for this host port
-    let _ = run_command(
-        "sudo",
-        &[
-            "iptables",
-            "-w",
-            "-t",
-            "nat",
-            "-D",
-            "PREROUTING",
-            "-p",
-            "tcp",
-            "--dport",
-            &host_port.to_string(),
-            "-j",
-            "DNAT",
-            "--to",
-            &format!("{}.2:{}", subnet, guest_port),
-        ],
+    let target = crate::vm::get_routable_ip(config, name)?;
+    let rules = port_forward_rules(&target, host_port, guest_port);
+    // Packets from 127.0.0.1 may only be routed out of a non-loopback
+    // interface when route_localnet is on for that interface, so enable
+    // it just on the interface that leads to this VM.
+    let script = format!(
+        r#"set -e
+dev=$(ip -o route get {target} | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+sysctl -qw "net.ipv4.conf.$dev.route_localnet=1"
+for rule in "{r0}" "{r1}" "{r2}"; do
+  iptables -w -t nat -C $rule 2>/dev/null || iptables -w -t nat -A $rule
+done
+"#,
+        r0 = rules[0],
+        r1 = rules[1],
+        r2 = rules[2],
     );
+    run_command("sudo", &["bash", "-c", &script])?;
 
-    // Add new port forward
-    run_command(
-        "sudo",
-        &[
-            "iptables",
-            "-w",
-            "-t",
-            "nat",
-            "-A",
-            "PREROUTING",
-            "-p",
-            "tcp",
-            "--dport",
-            &host_port.to_string(),
-            "-j",
-            "DNAT",
-            "--to",
-            &format!("{}.2:{}", subnet, guest_port),
-        ],
-    )?;
-
-    // Save port forwarding info
-    fs::write(
-        vm_dir.join("ports"),
-        format!("{}->{}", host_port, guest_port),
-    )?;
+    // Record the forward so `meda delete` can remove its rules.
+    let ports_file = vm_dir.join("ports");
+    let entry = format!("{}->{}", host_port, guest_port);
+    let existing = fs::read_to_string(&ports_file).unwrap_or_default();
+    if !existing.lines().any(|l| l == entry) {
+        let mut body = existing;
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        body.push_str(&entry);
+        body.push('\n');
+        fs::write(&ports_file, body)?;
+    }
 
     info!(
-        "Port forwarding set up: localhost:{} -> {}.2:{}",
-        host_port, subnet, guest_port
+        "Port forwarding set up: *:{} -> {}:{}",
+        host_port, target, guest_port
     );
 
     Ok(())
+}
+
+/// Remove the nat rules of every forward recorded in `<vmdir>/ports`.
+/// Best-effort: a rule that is already gone is not an error.
+fn remove_port_forwards(config: &Config, name: &str) {
+    let vm_dir = config.vm_dir(name);
+    let Ok(body) = fs::read_to_string(vm_dir.join("ports")) else {
+        return;
+    };
+    let Ok(target) = crate::vm::get_routable_ip(config, name) else {
+        return;
+    };
+    for line in body.lines() {
+        let Some((host, guest)) = line.split_once("->") else {
+            continue;
+        };
+        let (Ok(host), Ok(guest)) = (host.trim().parse(), guest.trim().parse()) else {
+            continue;
+        };
+        for rule in port_forward_rules(&target, host, guest) {
+            let mut args = vec!["iptables", "-w", "-t", "nat", "-D"];
+            args.extend(rule.split_whitespace());
+            let _ = run_command_quietly("sudo", &args);
+        }
+    }
 }
 
 /// Delete a tap device and verify it is gone from the kernel.
@@ -410,6 +433,8 @@ fn tap_exists(tap_name: &str) -> bool {
 
 pub async fn cleanup_networking(config: &Config, name: &str) -> Result<()> {
     let vm_dir = config.vm_dir(name);
+
+    remove_port_forwards(config, name);
 
     // Clean up iptables FORWARD rules for this VM's TAP device
     if let Ok(tap_name) = fs::read_to_string(vm_dir.join("tapdev")) {

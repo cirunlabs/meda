@@ -736,61 +736,109 @@ fn test_cli_vm_ssh_connectivity() {
     cleanup_test_env();
 }
 
-// Test SSH connectivity with port forwarding
+// Port forwarding: a connection to the forwarded host port, made from the
+// host itself, must reach the VM's sshd; deleting the VM removes the rules.
 #[test]
 #[serial]
 fn test_cli_vm_ssh_with_port_forward() {
     let _temp_dir = setup_test_env();
 
-    // 1. Create a VM
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args(["create", "ssh-port-test-vm", "--json"]);
     cmd.assert()
         .success()
         .stdout(predicate::str::contains("success\": true"));
 
-    // 2. Start the VM
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args(["start", "ssh-port-test-vm", "--json"]);
+    cmd.assert().success();
 
-    let start_result = cmd.assert();
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+    cmd.args(["port-forward", "ssh-port-test-vm", "2222", "22", "--json"]);
+    cmd.assert()
+        .success()
+        .stdout(predicate::str::contains("success\": true"));
 
-    if start_result.try_success().is_ok() {
-        // 3. Set up port forwarding for SSH
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-        cmd.args(["port-forward", "ssh-port-test-vm", "2222", "22", "--json"]);
-        cmd.assert()
-            .success()
-            .stdout(predicate::str::contains("success\": true"));
+    let ip = vm_ip("ssh-port-test-vm");
+    assert!(
+        wait_for_vm_ready(&ip),
+        "VM at {ip} never became reachable over SSH"
+    );
 
-        // 4. Wait for the VM's sshd, then test SSH via the forwarded port
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-        cmd.args(["get", "ssh-port-test-vm", "--json"]);
-        let output = cmd.assert().success();
-        let stdout = std::str::from_utf8(&output.get_output().stdout).unwrap();
-        let ip = serde_json::from_str::<serde_json::Value>(stdout)
-            .ok()
-            .and_then(|v| v.get("ip").and_then(|ip| ip.as_str()).map(String::from))
-            .filter(|ip| ip != "N/A");
-        if ip.as_deref().is_some_and(wait_for_vm_ready) {
-            // 5. Test SSH via port forward
-            test_ssh_connection_via_port("localhost", 2222);
-        } else {
-            println!("⚠️  VM not ready for SSH port forward testing");
-        }
+    let out = ssh_with_meda_key("127.0.0.1", 2222, "echo 'SSH via port forward successful'");
+    assert!(
+        out.contains("SSH via port forward successful"),
+        "unexpected output: {out}"
+    );
 
-        // 6. Stop the VM
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-        cmd.args(["stop", "ssh-port-test-vm", "--json"]);
-        cmd.assert().success();
-    }
-
-    // 7. Clean up
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args(["delete", "ssh-port-test-vm", "--json"]);
     cmd.assert().success();
 
+    let rules = std::process::Command::new("sudo")
+        .args(["iptables", "-w", "-t", "nat", "-S"])
+        .output()
+        .expect("failed to list nat rules");
+    let rules = String::from_utf8_lossy(&rules.stdout);
+    assert!(
+        !rules.contains("--dport 2222 "),
+        "port-forward rules left behind after delete:\n{rules}"
+    );
+
     cleanup_test_env();
+}
+
+// The host-routable IP `meda get` reports for a VM; panics if there is none.
+fn vm_ip(name: &str) -> String {
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+    cmd.args(["get", name, "--json"]);
+    let output = cmd.assert().success();
+    let stdout = std::str::from_utf8(&output.get_output().stdout).unwrap();
+    let info: serde_json::Value = serde_json::from_str(stdout)
+        .unwrap_or_else(|e| panic!("bad JSON from meda get: {e}: {stdout}"));
+    let ip = info.get("ip").and_then(|v| v.as_str()).unwrap_or("N/A");
+    assert_ne!(ip, "N/A", "meda get reported no IP for {name}: {stdout}");
+    ip.to_string()
+}
+
+// Run `command` over SSH as cirun, authenticating only with the key meda
+// injects into VMs it creates with default user-data. Panics with ssh's
+// stderr if the command fails; returns its stdout.
+fn ssh_with_meda_key(host: &str, port: u16, command: &str) -> String {
+    let key = dirs_home().join(".meda/ssh/id_ed25519");
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-p",
+        &port.to_string(),
+        "-i",
+        key.to_str().unwrap(),
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "LogLevel=ERROR",
+        &format!("cirun@{}", host),
+        command,
+    ]);
+    cmd.timeout(Duration::from_secs(30));
+    let output = cmd.output().expect("failed to run ssh");
+    assert!(
+        output.status.success(),
+        "ssh cirun@{host}:{port} '{command}' failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn dirs_home() -> std::path::PathBuf {
+    std::path::PathBuf::from(env::var("HOME").expect("HOME is not set"))
 }
 
 // Test VM from image with SSH
@@ -890,51 +938,6 @@ fn test_ssh_connection(ip: &str) {
         Err(e) => {
             println!("SSH command failed to execute (expected in CI): {}", e);
             // Don't fail the test if SSH command is not available
-        }
-    }
-}
-
-// Helper function to test SSH connection via port forwarding
-fn test_ssh_connection_via_port(host: &str, port: u16) {
-    println!("Testing SSH connection to {}:{}", host, port);
-
-    let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-p",
-        &port.to_string(),
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "BatchMode=yes",
-        &format!("cirun@{}", host),
-        "echo 'SSH via port forward successful'",
-    ]);
-
-    let result = cmd.output();
-
-    match result {
-        Ok(output) => {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                println!("SSH port forward test successful: {}", stdout.trim());
-                assert!(stdout.contains("SSH via port forward successful"));
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                println!(
-                    "SSH port forward test failed (expected in CI): {}",
-                    stderr.trim()
-                );
-            }
-        }
-        Err(e) => {
-            println!(
-                "SSH port forward command failed to execute (expected in CI): {}",
-                e
-            );
         }
     }
 }
