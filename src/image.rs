@@ -52,6 +52,10 @@ pub struct ImageManifest {
     pub artifacts: HashMap<String, String>, // artifact_type -> file_path
     pub metadata: HashMap<String, String>,
     pub created: u64,
+    /// Store digest this tag points at. Absent in tag dirs written by
+    /// meda v0.5.1 and earlier, which hold the image files themselves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 pub struct ImageRef {
@@ -153,8 +157,10 @@ pub async fn create_base_image(
         tag: tag.to_string(),
     };
 
-    let image_dir = image_ref.local_dir(config);
-    fs::create_dir_all(&image_dir)?;
+    // Build in a staging dir and install into the store, so an image
+    // re-created under an existing tag never overwrites files that VMs
+    // and templates use as their backing file.
+    let image_dir = crate::image_store::staging_dir(config)?;
 
     // Copy base artifacts to image directory
     let mut artifacts = HashMap::new();
@@ -206,9 +212,11 @@ pub async fn create_base_image(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
+        digest: None,
     };
 
     manifest.save(&image_dir)?;
+    crate::image_store::install_local(config, &image_ref, &image_dir)?;
 
     let message = format!("Successfully created image: {}", image_ref.url());
     if json {
@@ -243,42 +251,145 @@ pub async fn pull(
     }
 
     let image_dir = image_ref.local_dir(config);
-
-    // Check if image already exists locally
-    if image_dir.exists() && ImageManifest::load(&image_dir).is_ok() {
-        let message = format!("Image {} already exists locally", image_ref.url());
-        if json {
-            let result = ImageResult {
-                success: true,
-                message,
-            };
-            println!("{}", serde_json::to_string_pretty(&result)?);
-        } else {
-            println!("✅ {}", message);
-        }
-        return Ok(());
-    }
+    let existing = ImageManifest::load(&image_dir).ok();
 
     // Ensure ORAS is available
     let oras_path = ensure_oras_available(config).await?;
 
-    // Create temporary directory for downloaded artifacts
-    let temp_dir = std::env::temp_dir().join(format!(
-        "meda-pull-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-    ));
-    fs::create_dir_all(&temp_dir)?;
-
-    let image_ref_str = image_ref.url();
-
     // Get GitHub token for authentication (optional for public images)
     let github_token = env::var("GITHUB_TOKEN").ok();
 
+    // Resolve the tag to the registry's manifest digest. The digest names
+    // the immutable store directory, so a tag that moved gets new files
+    // instead of overwriting the ones existing VMs and templates overlay.
+    let digest = match resolve_remote_digest(&oras_path, &image_ref, github_token.as_deref()) {
+        Ok(d) => d,
+        Err(e) if existing.is_some() => {
+            // Offline or registry error: keep using what we have.
+            log::warn!("could not check {} for updates: {e}", image_ref.url());
+            return print_image_result(
+                json,
+                format!("Image {} already exists locally", image_ref.url()),
+            );
+        }
+        Err(e) => return Err(e),
+    };
+
+    if crate::image_store::contains(config, &digest) {
+        let up_to_date = existing.as_ref().and_then(|m| m.digest.as_deref()) == Some(&digest);
+        crate::image_store::point_tag(config, &image_ref, &digest)?;
+        let message = if up_to_date {
+            format!("Image {} already exists locally", image_ref.url())
+        } else {
+            format!("Image {} now points at {}", image_ref.url(), digest)
+        };
+        return print_image_result(json, message);
+    }
+
+    if !json {
+        println!("📥 Pulling {} ({})", image_ref.url(), digest);
+    }
+
+    // Create temporary directory for downloaded artifacts
+    let temp_dir = std::env::temp_dir().join(format!("meda-pull-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&temp_dir)?;
+    // Everything is assembled here and only moved into the store once
+    // complete; nothing is ever written into the tag directory.
+    let staging = crate::image_store::staging_dir(config)?;
+
+    let result = pull_into(
+        config,
+        &oras_path,
+        &image_ref,
+        &digest,
+        github_token.as_deref(),
+        &temp_dir,
+        &staging,
+        json,
+    )
+    .await;
+    fs::remove_dir_all(&temp_dir).ok();
+    if let Err(e) = result {
+        fs::remove_dir_all(&staging).ok();
+        return Err(e);
+    }
+
+    crate::image_store::install(config, &image_ref, &digest, &staging)?;
+
+    print_image_result(
+        json,
+        format!("Successfully pulled image {} ({})", image_ref.url(), digest),
+    )
+}
+
+fn print_image_result(json: bool, message: String) -> Result<()> {
+    if json {
+        let result = ImageResult {
+            success: true,
+            message,
+        };
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        println!("✅ {}", message);
+    }
+    Ok(())
+}
+
+/// Ask the registry which manifest digest `image_ref`'s tag points at.
+fn resolve_remote_digest(
+    oras_path: &Path,
+    image_ref: &ImageRef,
+    token: Option<&str>,
+) -> Result<String> {
+    let mut cmd = std::process::Command::new(oras_path);
+    cmd.args(["resolve", &image_ref.url()]);
+    if let Some(token) = token {
+        cmd.args(["--username", "token", "--password", token]);
+    }
+    let output = cmd.output()?;
+    if !output.status.success() {
+        return Err(Error::Other(format!(
+            "ORAS resolve failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    parse_resolved_digest(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Extract the digest from `oras resolve` output.
+fn parse_resolved_digest(stdout: &str) -> Result<String> {
+    let digest = stdout.trim();
+    let valid = crate::image_store::is_digest(digest);
+    if valid {
+        Ok(digest.to_string())
+    } else {
+        Err(Error::Other(format!(
+            "unexpected ORAS resolve output: {digest:?}"
+        )))
+    }
+}
+
+/// Download `digest` with ORAS into `temp_dir` and assemble the Meda
+/// image (reassembled chunks + manifest) in `staging`.
+#[allow(clippy::too_many_arguments)]
+async fn pull_into(
+    config: &Config,
+    oras_path: &Path,
+    image_ref: &ImageRef,
+    digest: &str,
+    github_token: Option<&str>,
+    temp_dir: &Path,
+    staging: &Path,
+    json: bool,
+) -> Result<()> {
+    // Pull by digest, not by tag: the tag may move again mid-download.
+    let image_ref_str = format!(
+        "{}/{}/{}@{}",
+        image_ref.registry, image_ref.org, image_ref.name, digest
+    );
+
     // Use ORAS to pull artifacts to temp directory with enhanced concurrency
-    let mut cmd = std::process::Command::new(&oras_path);
+    let mut cmd = std::process::Command::new(oras_path);
     cmd.args([
         "pull",
         &image_ref_str,
@@ -290,7 +401,7 @@ pub async fn pull(
     ]);
 
     // Set working directory to temp dir to ensure relative downloads
-    cmd.current_dir(&temp_dir);
+    cmd.current_dir(temp_dir);
 
     if !json {
         println!(
@@ -301,7 +412,7 @@ pub async fn pull(
     }
 
     // Add authentication if available
-    if let Some(ref token) = github_token {
+    if let Some(token) = github_token {
         cmd.args(["--username", "token", "--password", token]);
     }
 
@@ -315,7 +426,6 @@ pub async fn pull(
         let status = child.wait()?;
 
         if !status.success() {
-            fs::remove_dir_all(&temp_dir).ok();
             return Err(Error::Other("ORAS pull failed".to_string()));
         }
     } else {
@@ -325,7 +435,6 @@ pub async fn pull(
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
-            fs::remove_dir_all(&temp_dir).ok();
             return Err(Error::Other(format!(
                 "ORAS pull failed:\nSTDOUT: {}\nSTDERR: {}",
                 stdout, stderr
@@ -334,144 +443,96 @@ pub async fn pull(
     }
 
     // ORAS downloads files to the temp directory, so we need to scan there first
-    // If that fails, try scanning the assets images directory as a fallback
-
-    // First try temp directory where ORAS might have downloaded files
-    let mut found_artifacts = false;
-    if convert_oras_artifacts_to_meda(&temp_dir, &image_dir, &image_ref, json)
+    if convert_oras_artifacts_to_meda(temp_dir, staging, image_ref, json)
         .await
         .is_ok()
     {
-        found_artifacts = true;
-    } else {
-        // ORAS may have restored files to their original absolute paths from push time
-        // Look for temporary directories matching the push pattern in /tmp
-        if let Ok(tmp_entries) = fs::read_dir("/tmp") {
-            for entry in tmp_entries.flatten() {
+        return Ok(());
+    }
+
+    // ORAS may have restored files to their original absolute paths from push time
+    // Look for temporary directories matching the push pattern in /tmp
+    if let Ok(tmp_entries) = fs::read_dir("/tmp") {
+        for entry in tmp_entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let dir_name = path.file_name().unwrap().to_string_lossy();
+                // Look for directories matching meda-push-chunks-* pattern
+                if dir_name.starts_with("meda-push-chunks-") {
+                    if !json {
+                        println!("🔍 Found ORAS chunks in temp directory: {}", path.display());
+                    }
+                    if convert_oras_artifacts_to_meda(&path, staging, image_ref, json)
+                        .await
+                        .is_ok()
+                    {
+                        // Clean up the temp directory after successful processing
+                        fs::remove_dir_all(&path).ok();
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    // ORAS downloads to absolute paths with SHA256 digests, need to find them
+    // Check both new and old directory locations for compatibility
+    let search_dirs = vec![
+        config.asset_dir.join("images"), // New ~/.meda location
+        dirs::home_dir()
+            .unwrap_or_default()
+            .join(".ch-vms")
+            .join("assets")
+            .join("images"), // Old location
+    ];
+
+    let mut found_source_dir = None;
+    for assets_base in search_dirs {
+        let registry_dir = assets_base.join(image_ref.registry.replace(".", "_"));
+        let org_dir = registry_dir.join(&image_ref.org);
+
+        if !json {
+            println!("🔍 Searching for ORAS downloads in {}", org_dir.display());
+        }
+
+        // Look for any directory that contains sha256 (ORAS uses digest-based paths)
+        if org_dir.exists() {
+            for entry in fs::read_dir(&org_dir)? {
+                let entry = entry?;
                 let path = entry.path();
                 if path.is_dir() {
                     let dir_name = path.file_name().unwrap().to_string_lossy();
-                    // Look for directories matching meda-push-chunks-* pattern
-                    if dir_name.starts_with("meda-push-chunks-") {
-                        if !json {
-                            println!("🔍 Found ORAS chunks in temp directory: {}", path.display());
-                        }
-                        if convert_oras_artifacts_to_meda(&path, &image_dir, &image_ref, json)
-                            .await
-                            .is_ok()
-                        {
-                            found_artifacts = true;
-                            // Clean up the temp directory after successful processing
-                            fs::remove_dir_all(&path).ok();
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if !found_artifacts {
-        // Check if ORAS downloaded directly to the correct tag-based directory structure
-        if image_dir.exists() {
-            if !json {
-                println!(
-                    "📁 Found ORAS artifacts in tag directory: {}",
-                    image_dir.display()
-                );
-            }
-            // The files are already in the correct location, just create a manifest
-            create_manifest_from_tag_directory(&image_dir, &image_ref, json).await?;
-            found_artifacts = true;
-        } else {
-            // ORAS downloads to absolute paths with SHA256 digests, need to find them
-            // Check both new and old directory locations for compatibility
-            let search_dirs = vec![
-                config.asset_dir.join("images"), // New ~/.meda location
-                dirs::home_dir()
-                    .unwrap_or_default()
-                    .join(".ch-vms")
-                    .join("assets")
-                    .join("images"), // Old location
-            ];
-
-            let mut found_source_dir = None;
-            for assets_base in search_dirs {
-                let registry_dir = assets_base.join(image_ref.registry.replace(".", "_"));
-                let org_dir = registry_dir.join(&image_ref.org);
-
-                if !json {
-                    println!("🔍 Searching for ORAS downloads in {}", org_dir.display());
-                }
-
-                // Look for any directory that contains sha256 (ORAS uses digest-based paths)
-                if org_dir.exists() {
-                    for entry in fs::read_dir(&org_dir)? {
-                        let entry = entry?;
-                        let path = entry.path();
-                        if path.is_dir() {
-                            let dir_name = path.file_name().unwrap().to_string_lossy();
-                            if dir_name.contains("@sha256") || dir_name.contains("sha256") {
-                                // Found the SHA256 directory, now look for the actual digest subdirectory
-                                for subentry in fs::read_dir(&path)? {
-                                    let subentry = subentry?;
-                                    let subpath = subentry.path();
-                                    if subpath.is_dir() {
-                                        found_source_dir = Some(subpath);
-                                        break;
-                                    }
-                                }
+                    if dir_name.contains("@sha256") || dir_name.contains("sha256") {
+                        // Found the SHA256 directory, now look for the actual digest subdirectory
+                        for subentry in fs::read_dir(&path)? {
+                            let subentry = subentry?;
+                            let subpath = subentry.path();
+                            if subpath.is_dir() {
+                                found_source_dir = Some(subpath);
                                 break;
                             }
                         }
-                    }
-                    if found_source_dir.is_some() {
-                        break; // Found artifacts, stop searching
+                        break;
                     }
                 }
             }
-
-            if let Some(source_dir) = found_source_dir {
-                if !json {
-                    println!("📁 Found ORAS artifacts in: {}", source_dir.display());
-                }
-                // Convert from the SHA256 directory to our tag-based directory
-                convert_oras_artifacts_to_meda(&source_dir, &image_dir, &image_ref, json).await?;
-                found_artifacts = true;
-            } else {
-                // No SHA256 directory found, this shouldn't happen with ORAS downloads
-                if !json {
-                    println!("⚠️  No SHA256 artifact directory found, this may indicate an issue with ORAS download");
-                }
-                return Err(Error::Other(
-                    "ORAS artifacts not found in expected SHA256 directory".to_string(),
-                ));
+            if found_source_dir.is_some() {
+                break; // Found artifacts, stop searching
             }
         }
     }
 
-    if !found_artifacts {
-        return Err(Error::Other(
-            "No artifacts found in any expected location".to_string(),
-        ));
+    match found_source_dir {
+        Some(source_dir) => {
+            if !json {
+                println!("📁 Found ORAS artifacts in: {}", source_dir.display());
+            }
+            convert_oras_artifacts_to_meda(&source_dir, staging, image_ref, json).await
+        }
+        None => Err(Error::Other(
+            "ORAS artifacts not found in expected SHA256 directory".to_string(),
+        )),
     }
-
-    // Clean up temp files
-    fs::remove_dir_all(&temp_dir).ok();
-
-    let message = format!("Successfully pulled image {}", image_ref.url());
-
-    if json {
-        let result = ImageResult {
-            success: true,
-            message,
-        };
-        println!("{}", serde_json::to_string_pretty(&result)?);
-    } else {
-        println!("✅ {}", message);
-    }
-
-    Ok(())
 }
 
 /// Push an image to a registry using OCI client
@@ -534,10 +595,11 @@ pub async fn push(
         }
     }
 
-    let source_dir = found_image
+    let tag_dir = found_image
         .ok_or_else(|| Error::ImageNotFound(format!("Local image '{}' not found", name)))?;
 
-    let manifest = ImageManifest::load(&source_dir)?;
+    let manifest = ImageManifest::load(&tag_dir)?;
+    let source_dir = crate::image_store::artifact_dir(config, &tag_dir, &manifest);
 
     if dry_run {
         let message = format!(
@@ -1089,6 +1151,7 @@ async fn convert_oras_artifacts_to_meda(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
+        digest: None,
     };
 
     // Save manifest
@@ -1102,189 +1165,6 @@ async fn convert_oras_artifacts_to_meda(
         };
         println!(
             "✅ Converted to Meda format ({:.2} MB total){}",
-            total_size as f64 / 1024.0 / 1024.0,
-            chunk_info
-        );
-    }
-
-    Ok(())
-}
-
-/// Create a manifest from files already in the correct tag-based directory with chunk support
-async fn create_manifest_from_tag_directory(
-    image_dir: &Path,
-    image_ref: &ImageRef,
-    json: bool,
-) -> Result<()> {
-    if !json {
-        println!(
-            "📝 Creating manifest from tag directory with chunk detection: {}",
-            image_dir.display()
-        );
-    }
-
-    // Initialize file chunker for chunk detection
-    let chunker = FileChunker::new();
-
-    // First, detect all chunks in the image directory
-    let detected_chunks = chunker.detect_chunks(image_dir)?;
-
-    if !json && !detected_chunks.is_empty() {
-        println!(
-            "🔍 Detected {} chunked files in tag directory",
-            detected_chunks.len()
-        );
-        for (filename, (metadata, _chunks)) in &detected_chunks {
-            println!(
-                "📦 {} -> {} chunks ({:.2} MB total)",
-                filename,
-                metadata.total_chunks,
-                metadata.total_size as f64 / 1024.0 / 1024.0
-            );
-        }
-    }
-
-    // Reassemble chunked files
-    for (original_filename, (metadata, chunks)) in &detected_chunks {
-        let output_path = image_dir.join(original_filename);
-
-        if !json {
-            println!("🔧 Reassembling {}", original_filename);
-        }
-
-        chunker.reassemble_chunks(chunks, metadata, &output_path, json)?;
-
-        // Clean up chunk files after successful reassembly
-        chunker.cleanup_chunks(chunks)?;
-    }
-
-    let mut artifacts = HashMap::new();
-    let mut total_size = 0u64;
-
-    // Scan the image directory for known artifact files (excluding chunks)
-    if let Ok(entries) = fs::read_dir(image_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let file_name = path.file_name().unwrap().to_string_lossy();
-
-                // Skip chunk files - they've been processed
-                if file_name.contains(".chunk.") {
-                    continue;
-                }
-
-                let size = fs::metadata(&path)?.len();
-                total_size += size;
-
-                // Determine artifact type from filename
-                let artifact_type = if file_name.contains("base") || file_name.ends_with(".raw") {
-                    "base_image"
-                } else if file_name.contains("hypervisor-fw") || file_name.contains("fw") {
-                    "firmware"
-                } else if file_name.contains("cloud-hypervisor") && !file_name.contains("remote") {
-                    "hypervisor"
-                } else if file_name.contains("ch-remote") {
-                    "ch_remote"
-                } else if file_name.ends_with(".json") {
-                    continue; // Skip manifest files
-                } else {
-                    // Use filename as artifact type
-                    &file_name.replace("-", "_").replace(".", "_")
-                };
-
-                artifacts.insert(artifact_type.to_string(), file_name.to_string());
-
-                if !json {
-                    println!(
-                        "📁 Found artifact: {} → {} ({:.2} MB)",
-                        artifact_type,
-                        file_name,
-                        size as f64 / 1024.0 / 1024.0
-                    );
-                }
-            }
-        }
-    }
-
-    // Add reassembled files to artifacts (they should already be present from the scan above,
-    // but we want to make sure the total_size accounts for reassembled files)
-    for (original_filename, (_metadata, _)) in &detected_chunks {
-        // The reassembled files should have already been counted in the scan above,
-        // but let's make sure the total size is correct
-        let artifact_type = if original_filename.contains("base")
-            || original_filename.ends_with(".raw")
-        {
-            "base_image"
-        } else if original_filename.contains("hypervisor-fw") || original_filename.contains("fw") {
-            "firmware"
-        } else if original_filename.contains("cloud-hypervisor")
-            && !original_filename.contains("remote")
-        {
-            "hypervisor"
-        } else if original_filename.contains("ch-remote") {
-            "ch_remote"
-        } else {
-            &original_filename.replace("-", "_").replace(".", "_")
-        };
-
-        // If the artifact wasn't found in the scan (shouldn't happen), add it
-        if !artifacts.contains_key(artifact_type) {
-            let dest_file = match artifact_type {
-                "base_image" => "base.raw",
-                "firmware" => "hypervisor-fw",
-                "hypervisor" => "cloud-hypervisor",
-                "ch_remote" => "ch-remote",
-                _ => original_filename,
-            };
-            artifacts.insert(artifact_type.to_string(), dest_file.to_string());
-        }
-    }
-
-    // Create metadata
-    let mut metadata = HashMap::new();
-    metadata.insert("pulled_from".to_string(), image_ref.url());
-    metadata.insert(
-        "pulled_at".to_string(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            .to_string(),
-    );
-
-    // Add chunking metadata if any files were reassembled
-    if !detected_chunks.is_empty() {
-        let chunked_files: Vec<String> = detected_chunks.keys().cloned().collect();
-        metadata.insert("chunked_files".to_string(), chunked_files.join(","));
-        metadata.insert("reassembled_from_chunks".to_string(), "true".to_string());
-    }
-
-    // Create Meda manifest
-    let manifest = ImageManifest {
-        name: image_ref.name.clone(),
-        tag: image_ref.tag.clone(),
-        registry: image_ref.registry.clone(),
-        org: image_ref.org.clone(),
-        artifacts,
-        metadata,
-        created: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-    };
-
-    // Save manifest
-    manifest.save(image_dir)?;
-
-    if !json {
-        let chunk_info = if detected_chunks.is_empty() {
-            String::new()
-        } else {
-            format!(" (reassembled {} chunked files)", detected_chunks.len())
-        };
-        println!(
-            "✅ Created manifest with {} artifacts ({:.2} MB total){}",
-            manifest.artifacts.len(),
             total_size as f64 / 1024.0 / 1024.0,
             chunk_info
         );
@@ -1327,8 +1207,9 @@ pub async fn remove(
     let mut total_size = 0u64;
 
     if let Some(ref manifest) = manifest {
+        let artifact_dir = crate::image_store::artifact_dir(config, &image_dir, manifest);
         for artifact_file in manifest.artifacts.values() {
-            let artifact_path = image_dir.join(artifact_file);
+            let artifact_path = artifact_dir.join(artifact_file);
             if let Ok(metadata) = fs::metadata(&artifact_path) {
                 total_size += metadata.len();
             }
@@ -1351,8 +1232,12 @@ pub async fn remove(
         }
     }
 
-    // Remove the entire image directory
+    // Remove the tag, then its stored files unless a VM or another tag
+    // still uses them.
     fs::remove_dir_all(&image_dir)?;
+    if let Some(digest) = manifest.as_ref().and_then(|m| m.digest.as_deref()) {
+        crate::image_store::remove_if_unreferenced(config, digest)?;
+    }
 
     let message = format!(
         "Removed image {} ({:.2} MB)",
@@ -1420,8 +1305,11 @@ pub async fn list(config: &Config, json: bool) -> Result<()> {
                                     if let Ok(manifest) = ImageManifest::load(&tag_path) {
                                         // Calculate total size of artifacts
                                         let mut total_size = 0u64;
+                                        let artifact_dir = crate::image_store::artifact_dir(
+                                            config, &tag_path, &manifest,
+                                        );
                                         for artifact_file in manifest.artifacts.values() {
-                                            let artifact_path = tag_path.join(artifact_file);
+                                            let artifact_path = artifact_dir.join(artifact_file);
                                             if let Ok(metadata) = fs::metadata(&artifact_path) {
                                                 total_size += metadata.len();
                                             }
@@ -1478,43 +1366,32 @@ pub async fn prune(config: &Config, all: bool, force: bool, json: bool) -> Resul
 
     let images_dir = config.asset_dir.join("images");
 
-    if !images_dir.exists() {
-        let message = "No images directory found".to_string();
-        if json {
-            let result = ImageResult {
-                success: true,
-                message,
-            };
-            println!("{}", serde_json::to_string_pretty(&result)?);
-        } else {
-            info!("{}", message);
-        }
-        return Ok(());
-    }
-
     let mut removed_count = 0;
     let mut total_size = 0u64;
 
-    // For now, if --all is specified, remove all images
-    // TODO: Implement logic to detect unused images (not referenced by any VM)
+    // --all drops every tag. VMs keep their disks' backing files: the
+    // store below only removes content no remaining VM references.
     if all {
         if !force && !json {
             info!("Use --force to actually remove all images");
             return Ok(());
         }
 
-        // Remove entire images directory
-        if let Ok(_metadata) = fs::metadata(&images_dir) {
+        if images_dir.exists() {
             total_size = calculate_directory_size(&images_dir)?;
-        }
-
-        fs::remove_dir_all(&images_dir)?;
-        removed_count = 1; // Simplified count
-
-        if !json {
-            info!("Removed all images");
+            fs::remove_dir_all(&images_dir)?;
+            removed_count = 1; // Simplified count
+            if !json {
+                info!("Removed all images");
+            }
         }
     }
+
+    // Image content that no tag and no VM points at any more (e.g. the
+    // previous digest of a tag that moved).
+    let (removed, freed) = crate::image_store::prune(config)?;
+    removed_count += removed.len();
+    total_size += freed;
 
     let message = format!(
         "Removed {} image(s), freed {:.2} MB",
@@ -1598,8 +1475,9 @@ pub async fn create_from_vm(
         tag: tag.to_string(),
     };
 
-    let image_dir = image_ref.local_dir(config);
-    fs::create_dir_all(&image_dir)?;
+    // Build in a staging dir and install into the store (see
+    // create_base_image for why the tag dir is never written in place).
+    let image_dir = crate::image_store::staging_dir(config)?;
 
     // Convert VM rootfs to a standalone raw base image.
     // If the rootfs is a qcow2 overlay, this flattens it (merges backing + overlay)
@@ -1664,9 +1542,11 @@ pub async fn create_from_vm(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
+        digest: None,
     };
 
     manifest.save(&image_dir)?;
+    crate::image_store::install_local(config, &image_ref, &image_dir)?;
 
     let message = format!(
         "Successfully created image {} from VM {}",
@@ -1740,6 +1620,10 @@ async fn run_instant_core(
     if !image_ref.local_dir(config).exists() {
         pull(config, image, options.registry, options.org, true).await?;
     }
+    // Resolve the tag to one immutable digest up front; the template and
+    // every overlay below are built from exactly this content even if the
+    // tag is repointed meanwhile.
+    let local = crate::image_store::resolve(config, &image_ref)?;
 
     let slug = image_slug(&image_ref);
 
@@ -1770,7 +1654,7 @@ async fn run_instant_core(
             no_start: false,
             resources: options.resources.clone(),
         };
-        run_from_image(config, image, inst_opts, true).await?;
+        run_from_local(config, &image_ref, &local, inst_opts, true).await?;
         // Fresh-boot uses host-scoped tap networking, not the netns/veth
         // path, so report the routable guest IP directly. The host tap is
         // torn down by vm::delete -> cleanup_networking, same as any VM.
@@ -1783,14 +1667,14 @@ async fn run_instant_core(
         }));
     }
 
-    let template_name = template_name(&image_ref, &options.resources);
-    let template_dir = config.vm_dir(&template_name);
-    let has_template = template_dir.join("snapshot").join("config.json").exists();
+    let plan = plan_template(config, &local, &image_ref, &options.resources)?;
+    let template_name = plan.name;
 
-    if !has_template {
-        if template_dir.exists() {
-            let _ = vm::delete(config, &template_name, true).await;
-        }
+    for stale in &plan.stale {
+        log::info!("removing stale template {stale}");
+        let _ = vm::delete(config, stale, true).await;
+    }
+    if !plan.ready {
         let user_data_path = write_default_fast_user_data(config)?;
         let tpl_opts = RunOptions {
             vm_name: Some(&template_name),
@@ -1800,7 +1684,7 @@ async fn run_instant_core(
             no_start: false,
             resources: options.resources.clone(),
         };
-        run_from_image(config, image, tpl_opts, true).await?;
+        run_from_local(config, &image_ref, &local, tpl_opts, true).await?;
         wait_template_ssh(config, &template_name).await?;
         crate::snapshot::snapshot(config, &template_name, true).await?;
         vm::stop(config, &template_name, true).await?;
@@ -1832,30 +1716,121 @@ async fn run_instant_core(
     }))
 }
 
+/// What `meda run` should do about the hidden template for one image
+/// digest at one VM size.
+pub struct TemplatePlan {
+    /// Template VM name for this digest and size.
+    pub name: String,
+    /// A usable snapshot for exactly this digest already exists.
+    pub ready: bool,
+    /// Template VMs to delete before building this one: a half-built or
+    /// mismatched dir under `name`, and the pre-digest (v0.5.1) template
+    /// for the same image and size.
+    pub stale: Vec<String>,
+}
+
+fn plan_template(
+    config: &Config,
+    image: &crate::image_store::LocalImage,
+    image_ref: &ImageRef,
+    resources: &crate::vm::VmResources,
+) -> Result<TemplatePlan> {
+    let name = template_name(image_ref, &image.digest, resources);
+    let dir = config.vm_dir(&name);
+    // A template is only reused when its disk was recorded as built from
+    // this exact digest, never on the name alone.
+    let ready = dir.join("snapshot").join("config.json").exists()
+        && crate::image_store::vm_image_digest(&dir).as_deref() == Some(image.digest.as_str());
+    let mut stale = Vec::new();
+    if !ready && dir.exists() {
+        stale.push(name.clone());
+    }
+    let legacy = legacy_template_name(image_ref, resources);
+    if config.vm_dir(&legacy).exists() {
+        stale.push(legacy);
+    }
+    stale.extend(superseded_templates(config, image_ref, &name, resources));
+    Ok(TemplatePlan { name, ready, stale })
+}
+
+/// Templates for other digests of the same image at the same size (the
+/// tag has moved on) that no clone's disk overlays any more.
+fn superseded_templates(
+    config: &Config,
+    image_ref: &ImageRef,
+    current: &str,
+    resources: &crate::vm::VmResources,
+) -> Vec<String> {
+    let prefix = sanitize_vm_name(&format!("__tpl_{}_", image_slug(image_ref)));
+    let suffix = sanitize_vm_name(&format!(
+        "_{}c_{}_{}",
+        resources.cpus, resources.memory, resources.disk_size
+    ));
+    let mut names = Vec::new();
+    let mut in_use = std::collections::HashSet::new();
+    if let Ok(entries) = fs::read_dir(&config.vm_root) {
+        for e in entries.flatten() {
+            in_use.extend(crate::snapshot::clone_source(&e.path()));
+            let name = e.file_name().to_string_lossy().to_string();
+            let digest_part = name
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(&suffix));
+            let is_digest_template = digest_part
+                .is_some_and(|d| d.len() == 12 && d.bytes().all(crate::image_store::is_lower_hex));
+            if is_digest_template && name != current {
+                names.push(name);
+            }
+        }
+    }
+    names.retain(|n| !in_use.contains(n));
+    names
+}
+
 /// Flatten an image ref into a filesystem-safe slug (reused for the
 /// hidden template VM name). Collision on two refs that differ only
 /// in separators (e.g. `a:b` vs `a.b`) is accepted — callers should
 /// pass the canonical form produced by `meda pull`.
-/// Hidden template VM name for an image at one VM size. A restored clone
-/// keeps the template's CPUs, memory and disk, so each size needs its own
-/// template; sharing one would hand every clone the first caller's size.
-fn template_name(image_ref: &ImageRef, resources: &crate::vm::VmResources) -> String {
-    format!(
+/// Hidden template VM name for one image digest at one VM size. A
+/// restored clone keeps the template's CPUs, memory and disk, so each size
+/// needs its own template; sharing one would hand every clone the first
+/// caller's size. The digest is in the name so a tag that moves to new
+/// content gets a new template instead of restoring old memory on top of
+/// a different disk.
+fn template_name(image_ref: &ImageRef, digest: &str, resources: &crate::vm::VmResources) -> String {
+    let short = digest.strip_prefix("sha256:").unwrap_or(digest);
+    let short = &short[..short.len().min(12)];
+    sanitize_vm_name(&format!(
+        "__tpl_{}_{}_{}c_{}_{}",
+        image_slug(image_ref),
+        short,
+        resources.cpus,
+        resources.memory,
+        resources.disk_size,
+    ))
+}
+
+/// Template name used by meda v0.5.1 and earlier (no digest). Only used
+/// to find and remove those stale templates.
+fn legacy_template_name(image_ref: &ImageRef, resources: &crate::vm::VmResources) -> String {
+    sanitize_vm_name(&format!(
         "__tpl_{}_{}c_{}_{}",
         image_slug(image_ref),
         resources.cpus,
         resources.memory,
         resources.disk_size,
-    )
-    .chars()
-    .map(|c| {
-        if c.is_alphanumeric() || c == '_' {
-            c
-        } else {
-            '_'
-        }
-    })
-    .collect()
+    ))
+}
+
+fn sanitize_vm_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }
 
 fn image_slug(image_ref: &ImageRef) -> String {
@@ -1946,8 +1921,20 @@ pub async fn run_from_image(
         pull(config, image, options.registry, options.org, json).await?;
     }
 
-    // Load image manifest
-    let manifest = ImageManifest::load(&image_dir)?;
+    let local = crate::image_store::resolve(config, &image_ref)?;
+    run_from_local(config, &image_ref, &local, options, json).await
+}
+
+/// Create (and unless `no_start`, start) a VM whose disk overlays the
+/// immutable store copy of `local`.
+async fn run_from_local(
+    config: &Config,
+    image_ref: &ImageRef,
+    local: &crate::image_store::LocalImage,
+    options: RunOptions<'_>,
+    json: bool,
+) -> Result<()> {
+    let manifest = &local.manifest;
 
     // Generate VM name if not provided
     let generated_name = format!(
@@ -1980,43 +1967,30 @@ pub async fn run_from_image(
     // Create VM directory
     fs::create_dir_all(&vm_dir)?;
 
-    // Copy base image from the cached image
-    if let Some(base_image_file) = manifest.artifacts.get("base_image") {
-        let source_image = image_dir.join(base_image_file);
-        let vm_rootfs = vm_dir.join("rootfs.qcow2");
-
-        if source_image.exists() {
-            if !json {
-                info!(
-                    "Creating qcow2 overlay (backing: {})",
-                    source_image.display()
-                );
-            }
-            // Only override size if user requested non-default.
-            // Otherwise inherit backing file size (matches old raw copy behavior).
-            let overlay_size = if options.resources.disk_size != config.disk_size {
-                Some(options.resources.disk_size.as_str())
-            } else {
-                None
-            };
-            crate::util::create_qcow2_overlay(&source_image, &vm_rootfs, overlay_size)?;
-        } else {
-            return Err(Error::Other(format!(
-                "Base image artifact '{}' not found in image",
-                base_image_file
-            )));
-        }
-    } else {
-        return Err(Error::Other(
-            "Image manifest missing base_image artifact".to_string(),
-        ));
+    // Overlay the immutable store copy of the image, never the tag path.
+    let source_image = local.base_image()?;
+    let vm_rootfs = vm_dir.join("rootfs.qcow2");
+    if !json {
+        info!(
+            "Creating qcow2 overlay (backing: {})",
+            source_image.display()
+        );
     }
+    // Only override size if user requested non-default.
+    // Otherwise inherit backing file size (matches old raw copy behavior).
+    let overlay_size = if options.resources.disk_size != config.disk_size {
+        Some(options.resources.disk_size.as_str())
+    } else {
+        None
+    };
+    crate::util::create_qcow2_overlay(&source_image, &vm_rootfs, overlay_size)?;
+    crate::image_store::record_vm_image(&vm_dir, local)?;
 
     // Copy user-data from image if it exists, but generate fresh meta-data and network-config
     for (artifact_type, artifact_file) in &manifest.artifacts {
         match artifact_type.as_str() {
             "user-data" => {
-                let source = image_dir.join(artifact_file);
+                let source = local.dir.join(artifact_file);
                 let dest = vm_dir.join(artifact_file);
                 if source.exists() {
                     fs::copy(&source, &dest)?;
@@ -2265,16 +2239,241 @@ mod tests {
         }
     }
 
+    const DIGEST_A: &str =
+        "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const DIGEST_B: &str =
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn test_config(tmp: &TempDir) -> Config {
+        let mut config = Config::new().unwrap();
+        config.asset_dir = tmp.path().join("assets");
+        config.vm_root = tmp.path().join("vms");
+        fs::create_dir_all(&config.vm_root).unwrap();
+        config
+    }
+
+    /// Write an image the way pull does: files into a staging dir, then
+    /// hand it to the store under its registry digest.
+    fn pull_into_store(
+        config: &Config,
+        image_ref: &ImageRef,
+        digest: &str,
+        disk: &[u8],
+    ) -> crate::image_store::LocalImage {
+        let staged = crate::image_store::staging_dir(config).unwrap();
+        fs::write(staged.join("base.raw"), disk).unwrap();
+        let mut artifacts = HashMap::new();
+        artifacts.insert("base_image".to_string(), "base.raw".to_string());
+        ImageManifest {
+            name: image_ref.name.clone(),
+            tag: image_ref.tag.clone(),
+            registry: image_ref.registry.clone(),
+            org: image_ref.org.clone(),
+            artifacts,
+            metadata: HashMap::new(),
+            created: 0,
+            digest: None,
+        }
+        .save(&staged)
+        .unwrap();
+        crate::image_store::install(config, image_ref, digest, &staged).unwrap()
+    }
+
+    /// Leave a template VM dir on disk as `meda run` does after building
+    /// one: the VM's recorded image plus a memory snapshot.
+    fn build_template_on_disk(
+        config: &Config,
+        name: &str,
+        image: Option<&crate::image_store::LocalImage>,
+    ) {
+        let dir = config.vm_dir(name);
+        fs::create_dir_all(dir.join("snapshot")).unwrap();
+        fs::write(dir.join("snapshot").join("config.json"), "{}").unwrap();
+        if let Some(image) = image {
+            crate::image_store::record_vm_image(&dir, image).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_repull_of_moved_tag_never_reuses_stale_template() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let image_ref = ImageRef::parse("ubuntu:latest", "ghcr.io", "cirunlabs").unwrap();
+        let size = resources(4, "8G", "20G");
+
+        // pull tag -> build template
+        let old = pull_into_store(&config, &image_ref, DIGEST_A, b"old disk");
+        let old_backing = old.base_image().unwrap();
+        let old_plan = plan_template(&config, &old, &image_ref, &size).unwrap();
+        assert!(!old_plan.ready);
+        build_template_on_disk(&config, &old_plan.name, Some(&old));
+        assert!(
+            plan_template(&config, &old, &image_ref, &size)
+                .unwrap()
+                .ready
+        );
+
+        // pull the same tag again, now with new content
+        let new = pull_into_store(&config, &image_ref, DIGEST_B, b"new disk");
+
+        // The old template's backing file is untouched.
+        assert_eq!(fs::read(&old_backing).unwrap(), b"old disk");
+        // The tag now resolves to the new content at a different path.
+        let current = crate::image_store::resolve(&config, &image_ref).unwrap();
+        assert_eq!(current.digest, DIGEST_B);
+        assert_ne!(current.base_image().unwrap(), old_backing);
+        assert_eq!(
+            fs::read(current.base_image().unwrap()).unwrap(),
+            b"new disk"
+        );
+        assert_eq!(new.base_image().unwrap(), current.base_image().unwrap());
+        // run must build a fresh template, not reuse the old one.
+        let plan = plan_template(&config, &current, &image_ref, &size).unwrap();
+        assert!(!plan.ready);
+        assert_ne!(plan.name, old_plan.name);
+    }
+
+    #[test]
+    fn test_upgrade_from_v051_layout_rebuilds_stale_template() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let image_ref = ImageRef::parse("ubuntu:latest", "ghcr.io", "cirunlabs").unwrap();
+        let size = resources(4, "8G", "20G");
+
+        // v0.5.1 on disk: image files inside the tag dir, no digest, and a
+        // template named only by tag and size whose disk overlays that dir.
+        let tag_dir = image_ref.local_dir(&config);
+        fs::create_dir_all(&tag_dir).unwrap();
+        fs::write(tag_dir.join("base.raw"), b"overwritten disk").unwrap();
+        fs::write(
+            tag_dir.join("manifest.json"),
+            r#"{"name":"ubuntu","tag":"latest","registry":"ghcr.io","org":"cirunlabs",
+                "artifacts":{"base_image":"base.raw"},"metadata":{},"created":1}"#,
+        )
+        .unwrap();
+        let legacy_template = "__tpl_ghcr_io_cirunlabs_ubuntu_latest_4c_8G_20G";
+        build_template_on_disk(&config, legacy_template, None);
+
+        let local = crate::image_store::resolve(&config, &image_ref).unwrap();
+
+        // Migrated: the tag points at a digest whose files hold the same bytes.
+        assert!(local.digest.starts_with("sha256:"));
+        assert_eq!(
+            ImageManifest::load(&tag_dir).unwrap().digest.as_deref(),
+            Some(local.digest.as_str())
+        );
+        assert_ne!(local.base_image().unwrap(), tag_dir.join("base.raw"));
+        assert_eq!(
+            fs::read(local.base_image().unwrap()).unwrap(),
+            b"overwritten disk"
+        );
+        // The legacy file stays for overlays made by v0.5.1.
+        assert_eq!(
+            fs::read(tag_dir.join("base.raw")).unwrap(),
+            b"overwritten disk"
+        );
+        // Resolving again is stable.
+        assert_eq!(
+            crate::image_store::resolve(&config, &image_ref)
+                .unwrap()
+                .digest,
+            local.digest
+        );
+
+        // run must rebuild, and must remove the stale v0.5.1 template.
+        let plan = plan_template(&config, &local, &image_ref, &size).unwrap();
+        assert!(!plan.ready);
+        assert_ne!(plan.name, legacy_template);
+        assert!(plan.stale.contains(&legacy_template.to_string()));
+    }
+
+    #[test]
+    fn test_superseded_template_removed_only_when_no_clone_uses_it() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let image_ref = ImageRef::parse("ubuntu:latest", "ghcr.io", "cirunlabs").unwrap();
+        let size = resources(4, "8G", "20G");
+
+        let old = pull_into_store(&config, &image_ref, DIGEST_A, b"old disk");
+        let old_tpl = plan_template(&config, &old, &image_ref, &size)
+            .unwrap()
+            .name;
+        build_template_on_disk(&config, &old_tpl, Some(&old));
+        // A template for another size of the same image is not superseded.
+        let other_size = plan_template(&config, &old, &image_ref, &resources(2, "4G", "20G"))
+            .unwrap()
+            .name;
+        build_template_on_disk(&config, &other_size, Some(&old));
+        // A running clone's disk overlays the old template's disk.
+        fs::create_dir_all(config.vm_dir("ci-job-1")).unwrap();
+        crate::snapshot::record_clone_source(&config.vm_dir("ci-job-1"), &old_tpl).unwrap();
+
+        let new = pull_into_store(&config, &image_ref, DIGEST_B, b"new disk");
+        let plan = plan_template(&config, &new, &image_ref, &size).unwrap();
+        assert!(!plan.stale.contains(&old_tpl), "clone still needs it");
+        assert!(!plan.stale.contains(&other_size));
+
+        fs::remove_dir_all(config.vm_dir("ci-job-1")).unwrap();
+        let plan = plan_template(&config, &new, &image_ref, &size).unwrap();
+        assert!(plan.stale.contains(&old_tpl));
+        assert!(!plan.stale.contains(&other_size));
+    }
+
+    #[test]
+    fn test_prune_keeps_old_digest_until_no_vm_uses_it() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let image_ref = ImageRef::parse("ubuntu:latest", "ghcr.io", "cirunlabs").unwrap();
+
+        let old = pull_into_store(&config, &image_ref, DIGEST_A, b"old disk");
+        let vm_dir = config.vm_dir("ci-job-1");
+        fs::create_dir_all(&vm_dir).unwrap();
+        crate::image_store::record_vm_image(&vm_dir, &old).unwrap();
+        let new = pull_into_store(&config, &image_ref, DIGEST_B, b"new disk");
+
+        crate::image_store::prune(&config).unwrap();
+        assert_eq!(fs::read(old.base_image().unwrap()).unwrap(), b"old disk");
+
+        fs::remove_dir_all(&vm_dir).unwrap();
+        let (removed, _) = crate::image_store::prune(&config).unwrap();
+        assert_eq!(removed, vec![DIGEST_A.to_string()]);
+        assert!(old.base_image().is_err());
+        assert_eq!(fs::read(new.base_image().unwrap()).unwrap(), b"new disk");
+    }
+
+    #[test]
+    fn test_parse_resolved_digest_rejects_non_digests() {
+        assert_eq!(
+            parse_resolved_digest(&format!("{DIGEST_A}\n")).unwrap(),
+            DIGEST_A
+        );
+        assert!(parse_resolved_digest("sha256:../../etc").is_err());
+        assert!(parse_resolved_digest("Error: not found").is_err());
+        assert!(parse_resolved_digest("").is_err());
+    }
+
     #[test]
     fn test_template_name_is_per_vm_size() {
         // Clones inherit the template's CPUs, memory and disk, so a run
         // asking for a different size must not reuse another size's template.
         let image_ref = ImageRef::parse("ubuntu", "ghcr.io", "cirunlabs").unwrap();
-        let small = template_name(&image_ref, &resources(2, "1G", "10G"));
-        assert_eq!(small, template_name(&image_ref, &resources(2, "1G", "10G")));
-        assert_ne!(small, template_name(&image_ref, &resources(4, "1G", "10G")));
-        assert_ne!(small, template_name(&image_ref, &resources(2, "8G", "10G")));
-        assert_ne!(small, template_name(&image_ref, &resources(2, "1G", "20G")));
+        let small = template_name(&image_ref, DIGEST_A, &resources(2, "1G", "10G"));
+        assert_eq!(
+            small,
+            template_name(&image_ref, DIGEST_A, &resources(2, "1G", "10G"))
+        );
+        assert_ne!(
+            small,
+            template_name(&image_ref, DIGEST_A, &resources(4, "1G", "10G"))
+        );
+        assert_ne!(
+            small,
+            template_name(&image_ref, DIGEST_A, &resources(2, "8G", "10G"))
+        );
+        assert_ne!(
+            small,
+            template_name(&image_ref, DIGEST_A, &resources(2, "1G", "20G"))
+        );
     }
 
     #[test]
@@ -2375,6 +2574,7 @@ mod tests {
             artifacts,
             metadata,
             created: 1234567890,
+            digest: None,
         };
 
         // Save manifest

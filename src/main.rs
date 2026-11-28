@@ -7,6 +7,7 @@ mod error;
 mod gpt;
 mod host_capacity;
 mod image;
+mod image_store;
 mod netns;
 mod network;
 mod snapshot;

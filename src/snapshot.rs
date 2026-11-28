@@ -322,12 +322,14 @@ pub async fn clone_template(
         "user-data",
         "start.sh",
         "devices",
+        crate::image_store::VM_IMAGE_DIGEST_FILE,
     ] {
         let s = src.join(f);
         if s.exists() {
             fs::copy(&s, dst.join(f))?;
         }
     }
+    record_clone_source(&dst, template)?;
     let template_tap = fs::read_to_string(src.join("tapdev"))?.trim().to_string();
     let clone_tap = unique_tap_name(new_name);
     fs::write(dst.join("tapdev"), &clone_tap)?;
@@ -386,6 +388,22 @@ pub async fn clone_template(
         info!("cloned {} → {}", template, new_name);
     }
     Ok(())
+}
+
+/// File in a clone's VM dir naming the template its disk overlays.
+const CLONE_SOURCE_FILE: &str = "template";
+
+/// Record in a clone's `vm_dir` which template its disk overlays.
+pub fn record_clone_source(vm_dir: &Path, template: &str) -> Result<()> {
+    fs::write(vm_dir.join(CLONE_SOURCE_FILE), template)?;
+    Ok(())
+}
+
+/// Template recorded by [`record_clone_source`] in `vm_dir`, if any.
+pub fn clone_source(vm_dir: &Path) -> Option<String> {
+    fs::read_to_string(vm_dir.join(CLONE_SOURCE_FILE))
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 /// Replace references to `src_prefix` with `dst_prefix` (the per-VM
