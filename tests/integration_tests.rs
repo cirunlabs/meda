@@ -707,7 +707,13 @@ fn test_cli_vm_ssh_connectivity() {
         wait_for_vm_ready(&ip),
         "VM at {ip} never became reachable over SSH"
     );
-    let out = ssh_with_meda_key(&ip, 22, "echo 'SSH connection successful'");
+    let out = ssh_ok(
+        SshAuth::MedaKey,
+        &ip,
+        22,
+        "echo 'SSH connection successful'",
+        Duration::from_secs(30),
+    );
     assert!(
         out.contains("SSH connection successful"),
         "unexpected output: {out}"
@@ -717,10 +723,7 @@ fn test_cli_vm_ssh_connectivity() {
     // see where cold-boot time goes. systemd-analyze refuses mid-boot.
     println!(
         "{}",
-        ssh_with_meda_key(
-            &ip,
-            22,
-            "sudo journalctl -b -o short-monotonic --no-pager | grep -vE 'apparmor|audit' | grep -E 'Linux version|Starting|Started|Finished|Reached target|Up [0-9.]+ seconds'"
+        ssh_ok(SshAuth::MedaKey, &ip, 22, "sudo journalctl -b -o short-monotonic --no-pager | grep -vE 'apparmor|audit' | grep -E 'Linux version|Starting|Started|Finished|Reached target|Up [0-9.]+ seconds'", Duration::from_secs(30)
         )
     );
 
@@ -764,7 +767,13 @@ fn test_cli_vm_ssh_with_port_forward() {
         "VM at {ip} never became reachable over SSH"
     );
 
-    let out = ssh_with_meda_key("127.0.0.1", 2222, "echo 'SSH via port forward successful'");
+    let out = ssh_ok(
+        SshAuth::MedaKey,
+        "127.0.0.1",
+        2222,
+        "echo 'SSH via port forward successful'",
+        Duration::from_secs(30),
+    );
     assert!(
         out.contains("SSH via port forward successful"),
         "unexpected output: {out}"
@@ -787,6 +796,59 @@ fn test_cli_vm_ssh_with_port_forward() {
     cleanup_test_env();
 }
 
+enum SshAuth {
+    /// Only the key meda injects into VMs created with default user-data.
+    MedaKey,
+    /// Only password "cirun" (custom user-data sets it; no meda key).
+    Password,
+}
+
+// `ssh cirun@host -p port command`, non-interactive, ignoring host keys, and
+// killed after `timeout`: ConnectTimeout only covers the TCP connect, so a
+// VM whose sshd accepts but never answers would otherwise hang the test.
+fn ssh_command(auth: SshAuth, host: &str, port: u16, command: &str, timeout: Duration) -> Command {
+    let mut cmd = match auth {
+        SshAuth::MedaKey => {
+            let home = std::path::PathBuf::from(env::var("HOME").expect("HOME is not set"));
+            let key = home.join(".meda/ssh/id_ed25519");
+            let mut cmd = Command::new("ssh");
+            cmd.args(["-i", key.to_str().unwrap()]);
+            cmd.args(["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes"]);
+            cmd
+        }
+        SshAuth::Password => {
+            let mut cmd = Command::new("sshpass");
+            cmd.args(["-p", "cirun", "ssh"]);
+            cmd.args(["-o", "PreferredAuthentications=password"]);
+            cmd.args(["-o", "PubkeyAuthentication=no"]);
+            cmd
+        }
+    };
+    cmd.args(["-p", &port.to_string()]);
+    cmd.args(["-o", "ConnectTimeout=5"]);
+    cmd.args(["-o", "StrictHostKeyChecking=no"]);
+    cmd.args(["-o", "UserKnownHostsFile=/dev/null"]);
+    cmd.args(["-o", "LogLevel=ERROR"]);
+    cmd.arg(format!("cirun@{host}"));
+    cmd.arg(command);
+    cmd.timeout(timeout);
+    cmd
+}
+
+// Run `command` over SSH; panic with ssh's stderr if it fails, else return
+// its stdout.
+fn ssh_ok(auth: SshAuth, host: &str, port: u16, command: &str, timeout: Duration) -> String {
+    let output = ssh_command(auth, host, port, command, timeout)
+        .output()
+        .expect("failed to run ssh");
+    assert!(
+        output.status.success(),
+        "ssh cirun@{host}:{port} '{command}' failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 // The host-routable IP `meda get` reports for a VM; panics if there is none.
 fn vm_ip(name: &str) -> String {
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
@@ -798,46 +860,6 @@ fn vm_ip(name: &str) -> String {
     let ip = info.get("ip").and_then(|v| v.as_str()).unwrap_or("N/A");
     assert_ne!(ip, "N/A", "meda get reported no IP for {name}: {stdout}");
     ip.to_string()
-}
-
-// Run `command` over SSH as cirun, authenticating only with the key meda
-// injects into VMs it creates with default user-data. Panics with ssh's
-// stderr if the command fails; returns its stdout.
-fn ssh_with_meda_key(host: &str, port: u16, command: &str) -> String {
-    let key = dirs_home().join(".meda/ssh/id_ed25519");
-    let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-p",
-        &port.to_string(),
-        "-i",
-        key.to_str().unwrap(),
-        "-o",
-        "IdentitiesOnly=yes",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "LogLevel=ERROR",
-        &format!("cirun@{}", host),
-        command,
-    ]);
-    cmd.timeout(Duration::from_secs(30));
-    let output = cmd.output().expect("failed to run ssh");
-    assert!(
-        output.status.success(),
-        "ssh cirun@{host}:{port} '{command}' failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn dirs_home() -> std::path::PathBuf {
-    std::path::PathBuf::from(env::var("HOME").expect("HOME is not set"))
 }
 
 // A VM run from a local image accepts SSH with meda's key.
@@ -865,7 +887,13 @@ fn test_cli_run_image_ssh() {
         wait_for_vm_ready(&ip),
         "VM at {ip} never became reachable over SSH"
     );
-    let out = ssh_with_meda_key(&ip, 22, "echo 'SSH connection successful'");
+    let out = ssh_ok(
+        SshAuth::MedaKey,
+        &ip,
+        22,
+        "echo 'SSH connection successful'",
+        Duration::from_secs(30),
+    );
     assert!(
         out.contains("SSH connection successful"),
         "unexpected output: {out}"
@@ -1391,8 +1419,10 @@ runcmd:
     );
 
     // runcmd and packages run late in boot; wait for cloud-init to finish.
-    let status = ssh_with_password(
+    let status = ssh_ok(
+        SshAuth::Password,
         &ip,
+        22,
         "cloud-init status --wait || true",
         Duration::from_secs(180),
     );
@@ -1403,8 +1433,10 @@ runcmd:
     // Where cloud-init spent its time, in the test log.
     println!(
         "{}",
-        ssh_with_password(
+        ssh_ok(
+            SshAuth::Password,
             &ip,
+            22,
             "sudo cloud-init analyze blame | head -15",
             Duration::from_secs(30)
         )
@@ -1417,7 +1449,7 @@ runcmd:
         ("curl --version", "curl"),
         ("dpkg -s htop", "Status: install ok installed"),
     ] {
-        let out = ssh_with_password(&ip, command, Duration::from_secs(30));
+        let out = ssh_ok(SshAuth::Password, &ip, 22, command, Duration::from_secs(30));
         assert!(
             out.contains(expected),
             "'{command}' printed {out:?}, expected it to contain {expected:?}"
@@ -1433,39 +1465,6 @@ runcmd:
     cmd.assert().success();
 
     cleanup_test_env();
-}
-
-// Run `command` over SSH as cirun with password "cirun" only (no keys).
-// Panics with ssh's stderr if the command fails; returns its stdout.
-fn ssh_with_password(host: &str, command: &str, timeout: Duration) -> String {
-    let mut cmd = Command::new("sshpass");
-    cmd.args([
-        "-p",
-        "cirun",
-        "ssh",
-        "-o",
-        "PreferredAuthentications=password",
-        "-o",
-        "PubkeyAuthentication=no",
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "LogLevel=ERROR",
-        &format!("cirun@{}", host),
-        command,
-    ]);
-    cmd.timeout(timeout);
-    let output = cmd.output().expect("failed to run sshpass");
-    assert!(
-        output.status.success(),
-        "ssh cirun@{host} '{command}' failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 // COMPREHENSIVE END-TO-END INTEGRATION TEST
@@ -1697,23 +1696,13 @@ fn test_ssh_connectivity(ip: &str) -> bool {
         std::time::SystemTime::now()
     );
 
-    let mut cmd = Command::new("sshpass");
-    cmd.args([
-        "-p",
-        "cirun",
-        "ssh",
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        &format!("cirun@{}", ip),
+    let mut cmd = ssh_command(
+        SshAuth::Password,
+        ip,
+        22,
         "echo 'SSH test successful'",
-    ]);
-    // ConnectTimeout only covers the TCP connect; a VM whose sshd accepts but
-    // never answers would otherwise hang the probe (and the test) forever.
-    cmd.timeout(Duration::from_secs(15));
+        Duration::from_secs(15),
+    );
 
     match cmd.output() {
         Ok(output) => {
@@ -1754,20 +1743,8 @@ fn run_ssh_command(ip: &str, command: &str) -> bool {
         std::time::SystemTime::now()
     );
 
-    let mut cmd = Command::new("sshpass");
-    cmd.args([
-        "-p",
-        "cirun",
-        "ssh",
-        "-o",
-        "ConnectTimeout=30",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        &format!("cirun@{}", ip),
-        command,
-    ]);
+    // Generous timeout: callers install packages over this.
+    let mut cmd = ssh_command(SshAuth::Password, ip, 22, command, Duration::from_secs(600));
 
     match cmd.output() {
         Ok(output) => {
