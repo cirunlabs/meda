@@ -713,13 +713,14 @@ fn test_cli_vm_ssh_connectivity() {
         "unexpected output: {out}"
     );
 
-    // Guest boot breakdown in the test log, to see where cold-boot time goes.
+    // Guest boot timeline (seconds since kernel start) in the test log, to
+    // see where cold-boot time goes. systemd-analyze refuses mid-boot.
     println!(
         "{}",
         ssh_with_meda_key(
             &ip,
             22,
-            "systemd-analyze; systemd-analyze critical-chain --no-pager; systemd-analyze blame --no-pager | head -15"
+            "sudo journalctl -b -o short-monotonic --no-pager | grep -E 'Linux version|Reached target|ssh|cloud-init|Startup' | head -60"
         )
     );
 
