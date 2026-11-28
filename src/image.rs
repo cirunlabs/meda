@@ -349,7 +349,7 @@ fn resolve_remote_digest(
     let output = cmd.output()?;
     if !output.status.success() {
         return Err(Error::Other(format!(
-            "ORAS resolve failed: {}",
+            "ORAS pull failed: could not resolve digest: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
