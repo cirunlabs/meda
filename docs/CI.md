@@ -11,7 +11,8 @@ Runs on every push and pull request to `main`. All jobs run in parallel.
 - **Lint and Format**: `rustfmt`, Clippy (`-D warnings`), docs build, trailing whitespace, LF line endings.
 - **Unit Tests**: `cargo test --bins`.
 - **Integration (matrix)**: the integration tests split into groups (`basic`, `vm-create`, `vm-create-image`, `vm-image-workflow`, `vm-ssh`, `vm-ssh-port-forward`, `vm-ssh-userdata`, `vm-run-image`, `vm-image-resources`), one runner each, with KVM.
-  A bootstrapped asset dir (Ubuntu base image, cloud-hypervisor, firmware, ORAS) is cached and shared with every test through `MEDA_TEST_SEED_ASSETS`, so tests do not re-download the base image.
+  A bootstrapped asset dir (Ubuntu base image, cloud-hypervisor, firmware, ORAS) is cached in `/dev/shm` and hardlinked into each test's asset dir through `MEDA_TEST_SEED_ASSETS`, so tests do not re-download the base image. VM dirs stay on disk (cloud-hypervisor snapshots fail on tmpfs).
+  SSH tests fail when SSH fails, and `vm-ssh` prints the guest boot journal so boot-time regressions show up in the log.
 - **Advisories and Spelling**: `cargo audit`, `cargo machete`, secret grep, aspell. Informational, never fails.
 
 ### 2. goreleaser (`release.yml`)
@@ -24,7 +25,9 @@ Real release on tag pushes. Snapshot cross-compile (x86_64 + aarch64) on branch 
 - `CODECOV_TOKEN`: For code coverage reporting to Codecov
 
 ### Cache Strategy
-`.github/actions/rust` installs the pinned toolchain (minimal profile) and restores the cargo registry and `target/` (including incremental state) from the newest cache of its kind (`test` or `lint`). Pushes to `main` save a fresh cache per commit from the Unit Tests and Lint jobs.
+`.github/actions/rust` restores the pinned toolchain, the cargo registry and the target dir (including incremental state) from the newest cache of its kind (`test` or `lint`), then installs the toolchain if it was missing. `.github/actions/rust-save` drops the workspace's own binaries and saves a fresh cache per commit from the Unit Tests and Lint jobs on pushes to `main`.
+
+The target dir lives in `/dev/shm` (`CARGO_TARGET_DIR`) and CI builds without debug info (`CARGO_PROFILE_DEV_DEBUG=0`): unpacking to disk and linking 85 MB debug binaries were the slowest parts of a warm job.
 
 ## Code Quality Standards
 
