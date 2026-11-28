@@ -720,7 +720,7 @@ fn test_cli_vm_ssh_connectivity() {
         ssh_with_meda_key(
             &ip,
             22,
-            "sudo journalctl -b -o short-monotonic --no-pager | grep -E 'Linux version|Reached target|ssh|cloud-init|Startup' | head -60"
+            "sudo journalctl -b -o short-monotonic --no-pager | grep -vE 'apparmor|audit' | grep -E 'Linux version|Starting|Started|Finished|Reached target|Up [0-9.]+ seconds'"
         )
     );
 
