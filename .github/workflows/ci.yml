@@ -118,7 +118,10 @@ jobs:
               test_cli_create_with_user_data test_cli_complete_vm_workflow
           - group: vm-create-image
             seed: true
-            tests: test_cli_create_image_success test_cli_complete_image_workflow
+            tests: test_cli_create_image_success
+          - group: vm-image-workflow
+            seed: true
+            tests: test_cli_complete_image_workflow
           - group: vm-ssh
             seed: true
             tests: test_cli_vm_ssh_connectivity
@@ -143,28 +146,16 @@ jobs:
       # waits for it and prints its log.
       - name: Install system packages (background)
         run: |
+          # The runner image ships package lists, so try without the slow
+          # `apt-get update` first and only refresh them if that fails.
           nohup bash -c '
-            { sudo apt-get update -qq &&
+            install() {
               sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-                qemu-utils genisoimage iptables jq sshpass; } > "$RUNNER_TEMP/apt.log" 2>&1
+                qemu-utils genisoimage iptables jq sshpass
+            }
+            { install || { sudo apt-get update -qq && install; }; } > "$RUNNER_TEMP/apt.log" 2>&1
             echo $? > "$RUNNER_TEMP/apt.exit"
           ' > /dev/null 2>&1 &
-
-      - uses: ./.github/actions/rust
-        with:
-          kind: test
-
-      - name: Build
-        run: cargo test --test integration_tests --no-run
-
-      - name: Wait for system packages
-        run: |
-          until [ -f "$RUNNER_TEMP/apt.exit" ]; do sleep 1; done
-          cat "$RUNNER_TEMP/apt.log"
-          exit "$(cat "$RUNNER_TEMP/apt.exit")"
-
-      - name: Give the runner user rw access to /dev/kvm
-        run: sudo setfacl -m u:${USER}:rw /dev/kvm
 
       # One bootstrapped asset dir (Ubuntu base image + pinned hypervisor and
       # ORAS binaries) shared by every test via MEDA_TEST_SEED_ASSETS. The base
@@ -183,6 +174,22 @@ jobs:
         with:
           path: ${{ env.SEED_DIR }}
           key: ${{ steps.assets-key.outputs.key }}
+
+      - uses: ./.github/actions/rust
+        with:
+          kind: test
+
+      - name: Build
+        run: cargo test --test integration_tests --no-run
+
+      - name: Wait for system packages
+        run: |
+          until [ -f "$RUNNER_TEMP/apt.exit" ]; do sleep 1; done
+          cat "$RUNNER_TEMP/apt.log"
+          exit "$(cat "$RUNNER_TEMP/apt.exit")"
+
+      - name: Give the runner user rw access to /dev/kvm
+        run: sudo setfacl -m u:${USER}:rw /dev/kvm
 
       - name: Bootstrap VM assets
         if: matrix.seed && steps.assets.outputs.cache-hit != 'true'

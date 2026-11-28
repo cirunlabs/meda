@@ -15,8 +15,7 @@ fn setup_test_env() -> TempDir {
     seed_assets(&temp_dir.path().join("assets"));
     env::set_var("MEDA_ASSET_DIR", temp_dir.path().join("assets"));
     env::set_var("MEDA_VM_DIR", temp_dir.path().join("vms"));
-    // 2 of the runner's 4 vCPUs: cloud-init boots noticeably slower on one.
-    env::set_var("MEDA_CPUS", "2");
+    env::set_var("MEDA_CPUS", "1");
     env::set_var("MEDA_MEM", "512M");
     env::set_var("MEDA_DISK_SIZE", "3G"); // Reduced from 5G to save space in CI
     temp_dir
