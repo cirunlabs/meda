@@ -58,12 +58,10 @@ jobs:
             exit 1
           fi
 
-      - name: Save cargo cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/rust-save
         with:
-          path: ${{ steps.rust.outputs.cache-paths }}
-          key: ${{ steps.rust.outputs.cache-key }}
+          cache-key: ${{ steps.rust.outputs.cache-key }}
+          cache-paths: ${{ steps.rust.outputs.cache-paths }}
 
   unit-tests:
     name: Unit Tests
@@ -85,12 +83,10 @@ jobs:
       - name: Run unit tests
         run: cargo test --bins
 
-      - name: Save cargo cache
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/rust-save
         with:
-          path: ${{ steps.rust.outputs.cache-paths }}
-          key: ${{ steps.rust.outputs.cache-key }}
+          cache-key: ${{ steps.rust.outputs.cache-key }}
+          cache-paths: ${{ steps.rust.outputs.cache-paths }}
 
   integration:
     name: Integration (${{ matrix.group }})

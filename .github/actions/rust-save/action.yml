@@ -1,0 +1,32 @@
+name: Save Rust build cache
+description: >-
+  On pushes to main, drop the workspace crate's own final binaries (every job
+  relinks them from the cached incremental state anyway) and save the cache
+  restored by ./.github/actions/rust under this commit's key.
+
+inputs:
+  cache-key:
+    description: The cache-key output of ./.github/actions/rust.
+    required: true
+  cache-paths:
+    description: The cache-paths output of ./.github/actions/rust.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Prune workspace binaries
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      shell: bash
+      run: |
+        du -sh target
+        find target/debug -maxdepth 1 -type f -name meda -delete
+        find target/debug/deps -maxdepth 1 -type f \( -name 'meda-*' -o -name 'integration_tests-*' \) ! -name '*.d' -delete
+        du -sh target
+
+    - name: Save cargo cache
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.cache-paths }}
+        key: ${{ inputs.cache-key }}
