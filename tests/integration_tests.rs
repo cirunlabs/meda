@@ -1389,7 +1389,7 @@ runcmd:
         "{}",
         ssh_with_password(
             &ip,
-            "cloud-init analyze blame | head -15",
+            "sudo cloud-init analyze blame | head -15",
             Duration::from_secs(30)
         )
     );
