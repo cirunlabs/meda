@@ -151,13 +151,18 @@ jobs:
         run: |
           # The runner image ships package lists, so try without the slow
           # `apt-get update` first and only refresh them if that fails.
+          # needrestart's post-install service scan is skipped: the runner
+          # is thrown away after the job.
           nohup bash -c '
             install() {
-              sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
                 qemu-utils genisoimage iptables jq sshpass
             }
+            start=$SECONDS
             { install || { sudo apt-get update -qq && install; }; } > "$RUNNER_TEMP/apt.log" 2>&1
-            echo $? > "$RUNNER_TEMP/apt.exit"
+            status=$?
+            echo "apt took $((SECONDS - start)) s" >> "$RUNNER_TEMP/apt.log"
+            echo $status > "$RUNNER_TEMP/apt.exit"
           ' > /dev/null 2>&1 &
 
       # One bootstrapped asset dir (Ubuntu base image + pinned hypervisor and

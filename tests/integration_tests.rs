@@ -1384,6 +1384,15 @@ runcmd:
         status.contains("status: done"),
         "cloud-init did not finish: {status}"
     );
+    // Where cloud-init spent its time, in the test log.
+    println!(
+        "{}",
+        ssh_with_password(
+            &ip,
+            "cloud-init analyze blame | head -15",
+            Duration::from_secs(30)
+        )
+    );
 
     for (command, expected) in [
         ("whoami", "cirun"),
