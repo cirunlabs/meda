@@ -27,7 +27,7 @@ runs:
       shell: bash
       run: |
         channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
-        prefix="cargo-${{ inputs.kind }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}"
+        prefix="cargo-${{ inputs.kind }}-v2-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}"
         echo "prefix=${prefix}-" >> "$GITHUB_OUTPUT"
         echo "key=${prefix}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
         {
@@ -48,7 +48,7 @@ runs:
         key: ${{ steps.key.outputs.key }}
         restore-keys: |
           ${{ steps.key.outputs.prefix }}
-          cargo-${{ inputs.kind }}-
+          cargo-${{ inputs.kind }}-v2-
 
     - name: Install toolchain
       shell: bash

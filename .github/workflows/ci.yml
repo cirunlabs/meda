@@ -20,6 +20,10 @@ env:
   # Runner disks write ~300 MB/s, which made unpacking the ~1.5 GB target
   # cache take ~7 s; tmpfs (RAM) removes that wait.
   CARGO_TARGET_DIR: /dev/shm/target
+  # No debug info in CI: binaries shrink 85 -> 22 MB and the target dir
+  # 1.7 -> 0.7 GB, so restores and links are faster. Panic messages keep
+  # their file:line; only backtraces lose line numbers.
+  CARGO_PROFILE_DEV_DEBUG: "0"
 
 jobs:
   lint:
