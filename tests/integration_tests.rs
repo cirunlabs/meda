@@ -1340,8 +1340,9 @@ users:
     ssh_authorized_keys:
       - ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQC7... # Placeholder key
 ssh_pwauth: true
-# CI runners are in Azure; Ubuntu's Azure mirror makes the apt-get update
-# that `packages` forces several times faster than archive.ubuntu.com.
+# `packages` forces an apt-get update. Keep it short: CI runners are in
+# Azure, so use Ubuntu's Azure mirror, and index only `main` (where curl and
+# htop live) instead of every component of every pocket.
 apt:
   primary:
     - arches: [default]
@@ -1349,6 +1350,12 @@ apt:
   security:
     - arches: [default]
       uri: http://azure.archive.ubuntu.com/ubuntu/
+  sources_list: |
+    deb $PRIMARY $RELEASE main
+    deb $PRIMARY $RELEASE-updates main
+    deb $SECURITY $RELEASE-security main
+  conf: |
+    Acquire::Languages "none";
 packages:
   - curl
   - htop
