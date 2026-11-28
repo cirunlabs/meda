@@ -10,7 +10,7 @@ Runs on every push and pull request to `main`. All jobs run in parallel.
 
 - **Lint and Format**: `rustfmt`, Clippy (`-D warnings`), docs build, trailing whitespace, LF line endings.
 - **Unit Tests**: `cargo test --bins`.
-- **Integration (matrix)**: the integration tests split into groups (`basic`, `vm-creation`, `vm-ssh`, `vm-ssh-port-forward`, `vm-ssh-userdata`, `vm-image`), one runner each, with KVM.
+- **Integration (matrix)**: the integration tests split into groups (`basic`, `vm-create`, `vm-create-image`, `vm-ssh`, `vm-ssh-port-forward`, `vm-ssh-userdata`, `vm-run-image`, `vm-image-resources`), one runner each, with KVM.
   A bootstrapped asset dir (Ubuntu base image, cloud-hypervisor, firmware, ORAS) is cached and shared with every test through `MEDA_TEST_SEED_ASSETS`, so tests do not re-download the base image.
 - **Advisories and Spelling**: `cargo audit`, `cargo machete`, secret grep, aspell. Informational, never fails.
 

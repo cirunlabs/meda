@@ -111,12 +111,14 @@ jobs:
               test_cli_push_nonexistent_image test_cli_run_nonexistent_image
               test_cli_invalid_commands test_cli_json_flag_consistency
               test_cli_json_output_format
-          - group: vm-creation
+          - group: vm-create
             seed: true
             tests: >-
-              test_cli_create_vm_success test_cli_create_image_success
-              test_cli_create_with_force_flag test_cli_create_with_user_data
-              test_cli_complete_vm_workflow test_cli_complete_image_workflow
+              test_cli_create_vm_success test_cli_create_with_force_flag
+              test_cli_create_with_user_data test_cli_complete_vm_workflow
+          - group: vm-create-image
+            seed: true
+            tests: test_cli_create_image_success test_cli_complete_image_workflow
           - group: vm-ssh
             seed: true
             tests: test_cli_vm_ssh_connectivity
@@ -126,9 +128,12 @@ jobs:
           - group: vm-ssh-userdata
             seed: true
             tests: test_cli_vm_ssh_custom_userdata
-          - group: vm-image
+          - group: vm-run-image
             seed: true
-            tests: test_cli_run_image_ssh test_cli_vm_to_image_resource_preservation
+            tests: test_cli_run_image_ssh
+          - group: vm-image-resources
+            seed: true
+            tests: test_cli_vm_to_image_resource_preservation
     env:
       RUST_LOG: meda=info,integration_tests=info
     steps:
