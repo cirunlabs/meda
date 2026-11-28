@@ -37,7 +37,7 @@ runs:
           echo "~/.cargo/registry/index/"
           echo "~/.cargo/registry/cache/"
           echo "~/.cargo/git/db/"
-          echo "target/"
+          echo "${CARGO_TARGET_DIR:-target}/"
           echo "EOF"
         } >> "$GITHUB_OUTPUT"
 

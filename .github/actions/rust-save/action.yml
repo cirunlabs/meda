@@ -19,10 +19,11 @@ runs:
       if: github.event_name == 'push' && github.ref == 'refs/heads/main'
       shell: bash
       run: |
-        du -sh target
-        find target/debug -maxdepth 1 -type f -name meda -delete
-        find target/debug/deps -maxdepth 1 -type f \( -name 'meda-*' -o -name 'integration_tests-*' \) ! -name '*.d' -delete
-        du -sh target
+        target="${CARGO_TARGET_DIR:-target}"
+        du -sh "$target"
+        find "$target/debug" -maxdepth 1 -type f -name meda -delete
+        find "$target/debug/deps" -maxdepth 1 -type f \( -name 'meda-*' -o -name 'integration_tests-*' \) ! -name '*.d' -delete
+        du -sh "$target"
 
     - name: Save cargo cache
       if: github.event_name == 'push' && github.ref == 'refs/heads/main'

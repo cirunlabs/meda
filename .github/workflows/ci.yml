@@ -17,6 +17,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Runner disks write ~300 MB/s, which made unpacking the ~1.5 GB target
+  # cache take ~7 s; tmpfs (RAM) removes that wait.
+  CARGO_TARGET_DIR: /dev/shm/target
 
 jobs:
   lint:
@@ -160,8 +163,13 @@ jobs:
         if: matrix.seed
         id: assets-key
         run: |
-          echo "SEED_DIR=$RUNNER_TEMP/meda-seed" >> "$GITHUB_ENV"
-          echo "key=meda-assets-3G-${{ hashFiles('src/config.rs') }}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+          # Seed and per-test VM dirs live in RAM: unpacking the 3 GB base
+          # image to disk took ~10 s. Same filesystem, so tests can hardlink.
+          sudo mount -o remount,size=12G /dev/shm
+          mkdir -p /dev/shm/tmp
+          echo "SEED_DIR=/dev/shm/meda-seed" >> "$GITHUB_ENV"
+          echo "TMPDIR=/dev/shm/tmp" >> "$GITHUB_ENV"
+          echo "key=meda-assets-shm-3G-${{ hashFiles('src/config.rs') }}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
 
       - name: Restore VM assets
         if: matrix.seed
@@ -194,8 +202,8 @@ jobs:
           MEDA_VM_DIR: ${{ runner.temp }}/seed-vms
           MEDA_DISK_SIZE: 3G
         run: |
-          target/debug/meda create seed-vm --json
-          target/debug/meda delete seed-vm --json
+          "$CARGO_TARGET_DIR/debug/meda" create seed-vm --json
+          "$CARGO_TARGET_DIR/debug/meda" delete seed-vm --json
           ls -la "$SEED_DIR"
 
       - name: Run integration tests (${{ matrix.group }})
