@@ -713,6 +713,16 @@ fn test_cli_vm_ssh_connectivity() {
         "unexpected output: {out}"
     );
 
+    // Guest boot breakdown in the test log, to see where cold-boot time goes.
+    println!(
+        "{}",
+        ssh_with_meda_key(
+            &ip,
+            22,
+            "systemd-analyze; systemd-analyze critical-chain --no-pager; systemd-analyze blame --no-pager | head -15"
+        )
+    );
+
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args(["stop", "ssh-test-vm", "--json"]);
     cmd.assert().success();
