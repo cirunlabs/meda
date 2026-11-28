@@ -1,5 +1,5 @@
 use assert_cmd::Command;
-use backon::{BlockingRetryable, ExponentialBuilder};
+use backon::{BlockingRetryable, ConstantBuilder};
 use log::{debug, error, info, warn};
 use predicates::prelude::*;
 use serial_test::serial;
@@ -191,10 +191,11 @@ fn wait_for_vm_ready(ip: &str) -> bool {
 
     let result = vm_ready_check
         .retry(
-            &ExponentialBuilder::default()
-                .with_min_delay(Duration::from_secs(3)) // Start with 3s
-                .with_max_delay(Duration::from_secs(8)) // Max 8s between retries
-                .with_max_times(8), // Try up to 8 times (total ~1.5 minutes)
+            // Poll every second so the test continues as soon as sshd is up;
+            // 60 attempts keep the same ~1 minute budget as before.
+            &ConstantBuilder::default()
+                .with_delay(Duration::from_secs(1))
+                .with_max_times(60),
         )
         .call();
 
