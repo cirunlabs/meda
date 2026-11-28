@@ -1,5 +1,4 @@
 use assert_cmd::Command;
-use backon::{BlockingRetryable, ConstantBuilder};
 use log::{debug, error, info, warn};
 use predicates::prelude::*;
 use serial_test::serial;
@@ -189,15 +188,17 @@ fn wait_for_vm_ready(ip: &str) -> bool {
         }
     };
 
-    let result = vm_ready_check
-        .retry(
-            // Poll every second so the test continues as soon as sshd is up;
-            // 60 attempts keep the same ~1 minute budget as before.
-            &ConstantBuilder::default()
-                .with_delay(Duration::from_secs(1))
-                .with_max_times(60),
-        )
-        .call();
+    // Poll every second so the test continues as soon as sshd is up, but
+    // bound the wait by wall-clock time: one probe can take ~10 s (ping and
+    // ssh timeouts) when the VM is unreachable.
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let result = loop {
+        let attempt = vm_ready_check();
+        if attempt.is_ok() || std::time::Instant::now() >= deadline {
+            break attempt;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    };
 
     match result {
         Ok(()) => {
@@ -1754,6 +1755,9 @@ fn test_ssh_connectivity(ip: &str) -> bool {
         &format!("cirun@{}", ip),
         "echo 'SSH test successful'",
     ]);
+    // ConnectTimeout only covers the TCP connect; a VM whose sshd accepts but
+    // never answers would otherwise hang the probe (and the test) forever.
+    cmd.timeout(Duration::from_secs(15));
 
     match cmd.output() {
         Ok(output) => {

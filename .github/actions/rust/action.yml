@@ -1,8 +1,10 @@
 name: Rust toolchain and build cache
 description: >-
-  Install the toolchain pinned in rust-toolchain.toml (minimal profile) and
-  restore the cargo registry plus target dir, including incremental state, from
-  the newest cache of the given kind. Saving is left to one job per kind.
+  Restore the toolchain pinned in rust-toolchain.toml, the cargo registry and
+  the target dir (including incremental state) from the newest cache of the
+  given kind, then install the toolchain if the cache did not have it.
+  Saving is left to one job per kind, using the cache-key and cache-paths
+  outputs.
 
 inputs:
   kind:
@@ -13,34 +15,46 @@ outputs:
   cache-key:
     description: Exact key to save this kind's cache under for the current commit.
     value: ${{ steps.key.outputs.key }}
+  cache-paths:
+    description: Paths to pass to actions/cache/save.
+    value: ${{ steps.key.outputs.paths }}
 
 runs:
   using: composite
   steps:
+    - name: Compute cache key and paths
+      id: key
+      shell: bash
+      run: |
+        channel=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+        prefix="cargo-${{ inputs.kind }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}"
+        echo "prefix=${prefix}-" >> "$GITHUB_OUTPUT"
+        echo "key=${prefix}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+        {
+          echo "paths<<EOF"
+          echo "~/.rustup/toolchains/${channel}-x86_64-unknown-linux-gnu/"
+          echo "~/.rustup/update-hashes/${channel}-x86_64-unknown-linux-gnu"
+          echo "~/.cargo/registry/index/"
+          echo "~/.cargo/registry/cache/"
+          echo "~/.cargo/git/db/"
+          echo "target/"
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore cargo cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.key.outputs.paths }}
+        key: ${{ steps.key.outputs.key }}
+        restore-keys: |
+          ${{ steps.key.outputs.prefix }}
+          cargo-${{ inputs.kind }}-
+
     - name: Install toolchain
       shell: bash
       run: |
         rustup set profile minimal
         rustup toolchain install --no-self-update
         rustc --version
-
-    - name: Compute cache key
-      id: key
-      shell: bash
-      run: |
-        prefix="cargo-${{ inputs.kind }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.cargo/config.toml') }}"
-        echo "prefix=${prefix}-" >> "$GITHUB_OUTPUT"
-        echo "key=${prefix}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
-
-    - name: Restore cargo cache
-      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: |
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-          target/
-        key: ${{ steps.key.outputs.key }}
-        restore-keys: |
-          ${{ steps.key.outputs.prefix }}
-          cargo-${{ inputs.kind }}-
+        cargo clippy --version
+        rustfmt --version
