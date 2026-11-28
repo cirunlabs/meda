@@ -678,57 +678,37 @@ fn test_cli_complete_image_workflow() {
     cleanup_test_env();
 }
 
-// Test SSH connectivity to a running VM
+// A started VM accepts SSH with the key meda injects by default.
 #[test]
 #[serial]
 fn test_cli_vm_ssh_connectivity() {
     let _temp_dir = setup_test_env();
 
-    // 1. Create a VM
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args(["create", "ssh-test-vm", "--json"]);
     cmd.assert()
         .success()
         .stdout(predicate::str::contains("success\": true"));
 
-    // 2. Start the VM
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args(["start", "ssh-test-vm", "--json"]);
+    cmd.assert().success();
 
-    // Note: VM start might fail in CI environment without proper hypervisor setup
-    // But we can still test the command execution
-    let start_result = cmd.assert();
+    let ip = vm_ip("ssh-test-vm");
+    assert!(
+        wait_for_vm_ready(&ip),
+        "VM at {ip} never became reachable over SSH"
+    );
+    let out = ssh_with_meda_key(&ip, 22, "echo 'SSH connection successful'");
+    assert!(
+        out.contains("SSH connection successful"),
+        "unexpected output: {out}"
+    );
 
-    // If start succeeded, test SSH connectivity
-    if start_result.try_success().is_ok() {
-        // 3. Get VM details to find IP
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-        cmd.args(["get", "ssh-test-vm", "--json"]);
-        let output = cmd.assert().success();
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+    cmd.args(["stop", "ssh-test-vm", "--json"]);
+    cmd.assert().success();
 
-        // Parse JSON to get IP
-        let stdout = std::str::from_utf8(&output.get_output().stdout).unwrap();
-        if let Ok(vm_info) = serde_json::from_str::<serde_json::Value>(stdout) {
-            if let Some(ip) = vm_info.get("ip").and_then(|v| v.as_str()) {
-                if ip != "N/A" {
-                    // 4. Wait for VM to be ready for SSH
-                    if wait_for_vm_ready(ip) {
-                        // 5. Test SSH connectivity
-                        test_ssh_connection(ip);
-                    } else {
-                        println!("⚠️  VM not ready for SSH testing");
-                    }
-                }
-            }
-        }
-
-        // 6. Stop the VM
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-        cmd.args(["stop", "ssh-test-vm", "--json"]);
-        cmd.assert().success();
-    }
-
-    // 7. Clean up - delete the VM
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args(["delete", "ssh-test-vm", "--json"]);
     cmd.assert().success();
@@ -841,18 +821,16 @@ fn dirs_home() -> std::path::PathBuf {
     std::path::PathBuf::from(env::var("HOME").expect("HOME is not set"))
 }
 
-// Test VM from image with SSH
+// A VM run from a local image accepts SSH with meda's key.
 #[test]
 #[serial]
 fn test_cli_run_image_ssh() {
     let _temp_dir = setup_test_env();
 
-    // 1. Create an image first (if not already exists)
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args(["create-image", "ssh-test-image", "--json"]);
     cmd.assert().success();
 
-    // 2. Run VM from image
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args([
         "run",
@@ -861,85 +839,28 @@ fn test_cli_run_image_ssh() {
         "ssh-from-image-vm",
         "--json",
     ]);
+    cmd.assert().success();
 
-    let run_result = cmd.assert();
+    let ip = vm_ip("ssh-from-image-vm");
+    assert!(
+        wait_for_vm_ready(&ip),
+        "VM at {ip} never became reachable over SSH"
+    );
+    let out = ssh_with_meda_key(&ip, 22, "echo 'SSH connection successful'");
+    assert!(
+        out.contains("SSH connection successful"),
+        "unexpected output: {out}"
+    );
 
-    if run_result.try_success().is_ok() {
-        // 3. Get VM details
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-        cmd.args(["get", "ssh-from-image-vm", "--json"]);
-        let output = cmd.assert().success();
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+    cmd.args(["delete", "ssh-from-image-vm", "--json"]);
+    cmd.assert().success();
 
-        // Parse JSON to get IP
-        let stdout = std::str::from_utf8(&output.get_output().stdout).unwrap();
-        if let Ok(vm_info) = serde_json::from_str::<serde_json::Value>(stdout) {
-            if let Some(ip) = vm_info.get("ip").and_then(|v| v.as_str()) {
-                if ip != "N/A" {
-                    // 4. Wait for VM to be ready for SSH
-                    if wait_for_vm_ready(ip) {
-                        // 5. Test SSH
-                        test_ssh_connection(ip);
-                    } else {
-                        println!("⚠️  VM not ready for SSH testing");
-                    }
-                }
-            }
-        }
-
-        // 6. Clean up
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-        cmd.args(["delete", "ssh-from-image-vm", "--json"]);
-        cmd.assert().success();
-    }
-
-    // Clean up image
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args(["rmi", "ssh-test-image", "--force", "--json"]);
     cmd.assert().success();
 
     cleanup_test_env();
-}
-
-// Helper function to test SSH connection
-fn test_ssh_connection(ip: &str) {
-    println!("Testing SSH connection to VM at IP: {}", ip);
-
-    // Test basic SSH connectivity with timeout
-    let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "StrictHostKeyChecking=no",
-        "-o",
-        "UserKnownHostsFile=/dev/null",
-        "-o",
-        "BatchMode=yes", // Non-interactive mode
-        &format!("cirun@{}", ip),
-        "echo 'SSH connection successful'",
-    ]);
-
-    // SSH might fail due to various reasons (VM not fully booted, network issues, etc.)
-    // So we'll just attempt the connection and log the result
-    let result = cmd.output();
-
-    match result {
-        Ok(output) => {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                println!("SSH test successful: {}", stdout.trim());
-                assert!(stdout.contains("SSH connection successful"));
-            } else {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                println!("SSH test failed (expected in CI): {}", stderr.trim());
-                // Don't fail the test in CI environments where SSH might not work
-            }
-        }
-        Err(e) => {
-            println!("SSH command failed to execute (expected in CI): {}", e);
-            // Don't fail the test if SSH command is not available
-        }
-    }
 }
 
 // Test that images created from VMs persist customizations
@@ -1422,40 +1343,47 @@ runcmd:
         .success()
         .stdout(predicate::str::contains("success\": true"));
 
-    // 2. Start the VM
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args(["start", "ssh-custom-vm", "--json"]);
+    cmd.assert().success();
 
-    let start_result = cmd.assert();
+    // Custom user-data replaces meda's default, so there is no meda key in
+    // the VM: log in with the password the user-data sets.
+    let ip = vm_ip("ssh-custom-vm");
+    assert!(
+        wait_for_vm_ready(&ip),
+        "VM at {ip} never became reachable over SSH"
+    );
 
-    if start_result.try_success().is_ok() {
-        // 3. Get VM IP
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-        cmd.args(["get", "ssh-custom-vm", "--json"]);
-        let output = cmd.assert().success();
+    // runcmd and packages run late in boot; wait for cloud-init to finish.
+    let status = ssh_with_password(
+        &ip,
+        "cloud-init status --wait || true",
+        Duration::from_secs(180),
+    );
+    assert!(
+        status.contains("status: done"),
+        "cloud-init did not finish: {status}"
+    );
 
-        let stdout = std::str::from_utf8(&output.get_output().stdout).unwrap();
-        if let Ok(vm_info) = serde_json::from_str::<serde_json::Value>(stdout) {
-            if let Some(ip) = vm_info.get("ip").and_then(|v| v.as_str()) {
-                if ip != "N/A" {
-                    // 4. Wait for VM to be ready (custom user-data needs more time)
-                    if wait_for_vm_ready(ip) {
-                        // 5. Test SSH with additional commands
-                        test_ssh_with_commands(ip);
-                    } else {
-                        println!("⚠️  VM with custom user-data not ready for SSH testing");
-                    }
-                }
-            }
-        }
-
-        // 6. Stop the VM
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-        cmd.args(["stop", "ssh-custom-vm", "--json"]);
-        cmd.assert().success();
+    for (command, expected) in [
+        ("whoami", "cirun"),
+        ("pwd", "/home/cirun"),
+        ("cat /tmp/ready", "VM is ready for SSH"),
+        ("curl --version", "curl"),
+        ("dpkg -s htop", "Status: install ok installed"),
+    ] {
+        let out = ssh_with_password(&ip, command, Duration::from_secs(30));
+        assert!(
+            out.contains(expected),
+            "'{command}' printed {out:?}, expected it to contain {expected:?}"
+        );
     }
 
-    // 7. Clean up
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+    cmd.args(["stop", "ssh-custom-vm", "--json"]);
+    cmd.assert().success();
+
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
     cmd.args(["delete", "ssh-custom-vm", "--json"]);
     cmd.assert().success();
@@ -1463,56 +1391,37 @@ runcmd:
     cleanup_test_env();
 }
 
-// Helper function to test SSH with additional commands
-fn test_ssh_with_commands(ip: &str) {
-    println!("Testing SSH with commands to VM at IP: {}", ip);
-
-    let test_commands = vec![
-        ("whoami", "cirun"),
-        ("pwd", "/home/cirun"),
-        ("cat /tmp/ready", "VM is ready for SSH"),
-        ("curl --version", "curl"),
-    ];
-
-    for (command, expected_output) in test_commands {
-        let mut cmd = Command::new("ssh");
-        cmd.args([
-            "-o",
-            "ConnectTimeout=5",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "BatchMode=yes",
-            &format!("cirun@{}", ip),
-            command,
-        ]);
-
-        match cmd.output() {
-            Ok(output) => {
-                if output.status.success() {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    println!("Command '{}' output: {}", command, stdout.trim());
-
-                    if stdout.contains(expected_output) {
-                        println!("✅ Command '{}' test passed", command);
-                    } else {
-                        println!(
-                            "⚠️  Command '{}' output doesn't contain expected: {}",
-                            command, expected_output
-                        );
-                    }
-                } else {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    println!("❌ Command '{}' failed: {}", command, stderr.trim());
-                }
-            }
-            Err(e) => {
-                println!("❌ Failed to execute SSH command '{}': {}", command, e);
-            }
-        }
-    }
+// Run `command` over SSH as cirun with password "cirun" only (no keys).
+// Panics with ssh's stderr if the command fails; returns its stdout.
+fn ssh_with_password(host: &str, command: &str, timeout: Duration) -> String {
+    let mut cmd = Command::new("sshpass");
+    cmd.args([
+        "-p",
+        "cirun",
+        "ssh",
+        "-o",
+        "PreferredAuthentications=password",
+        "-o",
+        "PubkeyAuthentication=no",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "LogLevel=ERROR",
+        &format!("cirun@{}", host),
+        command,
+    ]);
+    cmd.timeout(timeout);
+    let output = cmd.output().expect("failed to run sshpass");
+    assert!(
+        output.status.success(),
+        "ssh cirun@{host} '{command}' failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 // COMPREHENSIVE END-TO-END INTEGRATION TEST
