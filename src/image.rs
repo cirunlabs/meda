@@ -168,7 +168,7 @@ pub async fn create_base_image(
     // Copy base raw image
     if config.base_raw.exists() {
         let image_raw = image_dir.join("base.raw");
-        fs::copy(&config.base_raw, &image_raw)?;
+        crate::util::copy_sparse(&config.base_raw, &image_raw)?;
         artifacts.insert("base_image".to_string(), "base.raw".to_string());
     }
 

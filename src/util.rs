@@ -412,6 +412,50 @@ pub fn format_timestamp(timestamp: u64) -> String {
     }
 }
 
+/// Copy `src` to `dst`, leaving runs of zero bytes as holes in `dst`, and
+/// copying `src`'s permissions. A raw disk image is mostly zeros, so this
+/// writes (and allocates) only its real data; `fs::copy` writes it all.
+/// Holes already in `src` are skipped without being read.
+pub fn copy_sparse(src: &Path, dst: &Path) -> Result<()> {
+    use nix::unistd::{lseek, Whence};
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::AsRawFd;
+
+    const BLOCK: usize = 1024 * 1024;
+    let zeros = vec![0u8; BLOCK];
+    let mut buf = vec![0u8; BLOCK];
+
+    let input = fs::File::open(src)?;
+    let len = input.metadata()?.len();
+    let output = fs::File::create(dst)?;
+    output.set_len(len)?;
+
+    let fd = input.as_raw_fd();
+    let mut pos: u64 = 0;
+    while pos < len {
+        // Next data region; ENXIO means only a hole remains.
+        let data = match lseek(fd, pos as i64, Whence::SeekData) {
+            Ok(off) => off as u64,
+            Err(nix::errno::Errno::ENXIO) => break,
+            Err(e) => return Err(std::io::Error::from(e).into()),
+        };
+        let hole = lseek(fd, data as i64, Whence::SeekHole).map_err(std::io::Error::from)? as u64;
+        let mut off = data;
+        while off < hole {
+            let n = ((hole - off) as usize).min(BLOCK);
+            input.read_exact_at(&mut buf[..n], off)?;
+            // Slice equality compiles to memcmp, fast even in debug builds.
+            if buf[..n] != zeros[..n] {
+                output.write_all_at(&buf[..n], off)?;
+            }
+            off += n as u64;
+        }
+        pos = hole;
+    }
+    fs::set_permissions(dst, input.metadata()?.permissions())?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,5 +663,36 @@ mod tests {
 
         let read_content = fs::read_to_string(path).unwrap();
         assert_eq!(read_content, content);
+    }
+
+    #[test]
+    fn copy_sparse_copies_content_and_leaves_zero_runs_unallocated() {
+        use std::os::unix::fs::{FileExt, MetadataExt};
+        const MIB: u64 = 1024 * 1024;
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("disk.raw");
+        let dst = dir.path().join("copy.raw");
+
+        // 64 MiB image: a hole, 8 MiB of zeros actually written to disk
+        // (as a cache restore produces), and two small data regions.
+        let f = fs::File::create(&src).unwrap();
+        f.set_len(64 * MIB).unwrap();
+        f.write_all_at(&vec![0u8; 8 * MIB as usize], 8 * MIB)
+            .unwrap();
+        f.write_all_at(b"boot sector", 0).unwrap();
+        f.write_all_at(&vec![0xAB; MIB as usize], 40 * MIB).unwrap();
+        f.sync_all().unwrap();
+        drop(f);
+
+        copy_sparse(&src, &dst).unwrap();
+
+        assert_eq!(fs::read(&dst).unwrap(), fs::read(&src).unwrap());
+        // Only the two data regions should be allocated (a few MiB at most,
+        // allowing for filesystem block rounding), not the 8 MiB of zeros.
+        let allocated = fs::metadata(&dst).unwrap().blocks() * 512;
+        assert!(
+            allocated < 4 * MIB,
+            "copy allocates {allocated} bytes; zero runs were written out"
+        );
     }
 }
