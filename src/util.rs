@@ -360,6 +360,33 @@ pub fn cpus_flag_value<T: std::fmt::Display>(boot: T, has_devices: bool) -> Stri
     }
 }
 
+/// Parse a disk size as meda's CLI takes it (`10G`, `5120M`, `40g`,
+/// `1T`, or plain bytes) into bytes. Units are binary (1G = 2^30).
+pub fn parse_size_bytes(size: &str) -> Option<u64> {
+    let size = size.trim();
+    let (num, shift) = match size.chars().last()?.to_ascii_uppercase() {
+        'K' => (&size[..size.len() - 1], 10),
+        'M' => (&size[..size.len() - 1], 20),
+        'G' => (&size[..size.len() - 1], 30),
+        'T' => (&size[..size.len() - 1], 40),
+        _ => (size, 0),
+    };
+    num.parse::<u64>().ok()?.checked_mul(1u64 << shift)
+}
+
+/// The size to grow a VM's root disk to, given the requested size and the
+/// base disk's size in bytes. Never smaller than the base: a qcow2 overlay
+/// smaller than its backing file cuts off the end of the disk (a 10G
+/// overlay over a 40G Windows image cannot boot), and raw resize refuses
+/// to shrink. None means keep the base size.
+pub fn grow_only_size(requested: Option<&str>, base_bytes: u64) -> Option<String> {
+    let requested = requested?;
+    match parse_size_bytes(requested) {
+        Some(bytes) if bytes <= base_bytes => None,
+        _ => Some(requested.to_string()),
+    }
+}
+
 /// How a VM's root disk is stored in its VM dir.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DiskFormat {
@@ -647,6 +674,31 @@ mod tests {
         assert!(disks[0].contains("image_type=qcow2"), "{flags}");
         assert!(disks[1].contains("/vms/a/ci.iso"), "{flags}");
         assert!(disks[1].contains("image_type=raw"), "{flags}");
+    }
+
+    #[test]
+    fn disk_sizes_parse_with_binary_units() {
+        assert_eq!(parse_size_bytes("10G"), Some(10 << 30));
+        assert_eq!(parse_size_bytes("40g"), Some(40 << 30));
+        assert_eq!(parse_size_bytes("5120M"), Some(5120 << 20));
+        assert_eq!(parse_size_bytes("1T"), Some(1 << 40));
+        assert_eq!(parse_size_bytes("4096"), Some(4096));
+        assert_eq!(parse_size_bytes("lots"), None);
+        assert_eq!(parse_size_bytes(""), None);
+    }
+
+    #[test]
+    fn root_disk_never_shrinks_below_the_image() {
+        let forty = 40u64 << 30;
+        assert_eq!(grow_only_size(Some("10G"), forty), None);
+        assert_eq!(grow_only_size(Some("40G"), forty), None);
+        assert_eq!(grow_only_size(Some("60G"), forty), Some("60G".to_string()));
+        assert_eq!(grow_only_size(None, forty), None);
+        // An unparseable size is passed on for qemu-img to report.
+        assert_eq!(
+            grow_only_size(Some("lots"), forty),
+            Some("lots".to_string())
+        );
     }
 
     #[test]

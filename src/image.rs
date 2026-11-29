@@ -2095,14 +2095,19 @@ async fn run_from_local(
     }
     // Only override size if user requested non-default.
     // Otherwise inherit backing file size (matches old raw copy behavior).
-    let overlay_size = if options.resources.disk_size != config.disk_size {
-        Some(options.resources.disk_size.as_str())
-    } else {
-        None
-    };
+    // Never smaller than the image itself (see grow_only_size).
+    let requested = (options.resources.disk_size != config.disk_size)
+        .then_some(options.resources.disk_size.as_str());
+    let overlay_size = crate::util::grow_only_size(requested, fs::metadata(&source_image)?.len());
+    if let (Some(r), None) = (requested, &overlay_size) {
+        log::warn!(
+            "disk size {r} is not larger than image {}; keeping the image's size",
+            image_ref.url()
+        );
+    }
     options
         .disk_format
-        .create_rootfs(&source_image, &vm_dir, overlay_size)?;
+        .create_rootfs(&source_image, &vm_dir, overlay_size.as_deref())?;
     crate::image_store::record_vm_image(&vm_dir, local)?;
     os.record(&vm_dir)?;
 
