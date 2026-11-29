@@ -52,6 +52,8 @@ pub struct Config {
     pub mem: String,
     pub disk_size: String,
     pub chunking: ChunkingConfig,
+    /// [`crate::guest::WINDOWS_SNAPSHOT_ENV`] is set to `1`.
+    pub windows_snapshot: bool,
 }
 
 impl Config {
@@ -125,6 +127,7 @@ impl Config {
             mem,
             disk_size,
             chunking,
+            windows_snapshot: env::var(crate::guest::WINDOWS_SNAPSHOT_ENV).as_deref() == Ok("1"),
         })
     }
 

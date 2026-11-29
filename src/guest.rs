@@ -11,6 +11,11 @@ use crate::error::Result;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Set to `1` to let Windows guests be snapshotted and take `meda run`'s
+/// template fast path. Off by default: snapshot/restore of Windows guests
+/// has not been tested on real hardware yet.
+pub const WINDOWS_SNAPSHOT_ENV: &str = "MEDA_EXPERIMENTAL_WINDOWS_SNAPSHOT";
+
 /// Manifest metadata key and VM dir file name holding the guest OS.
 pub const OS_KEY: &str = "os";
 
@@ -73,6 +78,16 @@ impl GuestOs {
             crate::util::ensure_pinned_binary(pin.url, pin.sha256, &config.uefi_fw_bin).await?;
         }
         Ok(())
+    }
+
+    /// Why this guest may not be snapshotted, or None when it may.
+    pub fn snapshot_blocker(self, config: &Config) -> Option<String> {
+        if self == GuestOs::Windows && !config.windows_snapshot {
+            return Some(format!(
+                "snapshot/restore of Windows guests is untested; set {WINDOWS_SNAPSHOT_ENV}=1 to try it"
+            ));
+        }
+        None
     }
 
     /// Value written to manifest metadata and VM dirs.
@@ -168,6 +183,19 @@ mod tests {
         let config = config_in(&tmp);
         GuestOs::Linux.ensure_firmware(&config).await.unwrap();
         assert!(!config.uefi_fw_bin.exists());
+    }
+
+    #[test]
+    fn windows_snapshots_are_blocked_unless_opted_in() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = config_in(&tmp);
+        config.windows_snapshot = false;
+        let reason = GuestOs::Windows.snapshot_blocker(&config).unwrap();
+        assert!(reason.contains(WINDOWS_SNAPSHOT_ENV), "{reason}");
+        assert_eq!(GuestOs::Linux.snapshot_blocker(&config), None);
+
+        config.windows_snapshot = true;
+        assert_eq!(GuestOs::Windows.snapshot_blocker(&config), None);
     }
 
     #[test]

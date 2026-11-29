@@ -42,6 +42,11 @@ pub async fn snapshot(config: &Config, name: &str, json: bool) -> Result<()> {
     if !vm_dir.exists() {
         return Err(Error::VmNotFound(name.to_string()));
     }
+    if let Some(reason) = crate::guest::GuestOs::of_vm(&vm_dir).snapshot_blocker(config) {
+        return Err(Error::Other(format!(
+            "cannot snapshot VM '{name}': {reason}"
+        )));
+    }
     if !vm::check_vm_running(config, name)? {
         return Err(Error::VmNotRunning(name.to_string()));
     }
@@ -527,6 +532,23 @@ fn dir_size(path: &Path) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn snapshot_of_windows_vm_is_refused_with_the_opt_in_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::new().unwrap();
+        config.vm_root = tmp.path().to_path_buf();
+        config.windows_snapshot = false;
+        let vm_dir = config.vm_dir("win");
+        fs::create_dir_all(&vm_dir).unwrap();
+        crate::guest::GuestOs::Windows.record(&vm_dir).unwrap();
+
+        let err = snapshot(&config, "win", true).await.unwrap_err();
+        assert!(
+            err.to_string().contains(crate::guest::WINDOWS_SNAPSHOT_ENV),
+            "{err}"
+        );
+    }
 
     #[test]
     fn dir_size_empty() {

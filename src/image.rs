@@ -1694,7 +1694,8 @@ async fn run_instant_core(
     // A VM the fast path cannot serve skips the template/snapshot/clone
     // path entirely and boots fresh from the image. Slower, but the only
     // path that works for it.
-    if let Some(reason) = fast_path_blocker(&options.resources, options.disk_format) {
+    let os = crate::guest::GuestOs::of_metadata(&local.manifest.metadata);
+    if let Some(reason) = fast_path_blocker(config, os, &options.resources, options.disk_format) {
         eprintln!("meda run: cold-booting because {reason}");
         let instance = match options.vm_name {
             Some(n) => n.to_string(),
@@ -1783,6 +1784,8 @@ async fn run_instant_core(
 /// Why `meda run` must cold-boot a fresh VM instead of restoring a clone
 /// of the image's template snapshot, or None when the fast path applies.
 pub fn fast_path_blocker(
+    config: &Config,
+    os: crate::guest::GuestOs,
     resources: &crate::vm::VmResources,
     disk_format: crate::util::DiskFormat,
 ) -> Option<String> {
@@ -1796,7 +1799,7 @@ pub fn fast_path_blocker(
     if disk_format == crate::util::DiskFormat::Raw {
         return Some("the template fast path needs a qcow2 root disk, not raw".to_string());
     }
-    None
+    os.snapshot_blocker(config)
 }
 
 /// What `meda run` should do about the hidden template for one image
@@ -2296,24 +2299,50 @@ mod tests {
     use std::env;
     use tempfile::TempDir;
 
+    use crate::guest::GuestOs;
+    use crate::util::DiskFormat;
+
     #[test]
     fn plain_qcow2_vm_takes_the_fast_path() {
+        let tmp = TempDir::new().unwrap();
         let r = resources(2, "1024M", "10G");
-        assert_eq!(fast_path_blocker(&r, crate::util::DiskFormat::Qcow2), None);
+        let blocker = fast_path_blocker(&test_config(&tmp), GuestOs::Linux, &r, DiskFormat::Qcow2);
+        assert_eq!(blocker, None);
     }
 
     #[test]
     fn raw_disk_vm_cold_boots_and_says_why() {
+        let tmp = TempDir::new().unwrap();
         let r = resources(2, "1024M", "10G");
-        let reason = fast_path_blocker(&r, crate::util::DiskFormat::Raw).unwrap();
+        let reason =
+            fast_path_blocker(&test_config(&tmp), GuestOs::Linux, &r, DiskFormat::Raw).unwrap();
         assert!(reason.contains("raw"), "{reason}");
     }
 
     #[test]
     fn vm_with_devices_cold_boots() {
+        let tmp = TempDir::new().unwrap();
         let mut r = resources(2, "1024M", "10G");
         r.devices = vec!["/sys/bus/pci/devices/0000:01:00.0".to_string()];
-        assert!(fast_path_blocker(&r, crate::util::DiskFormat::Qcow2).is_some());
+        let blocker = fast_path_blocker(&test_config(&tmp), GuestOs::Linux, &r, DiskFormat::Qcow2);
+        assert!(blocker.is_some());
+    }
+
+    #[test]
+    fn windows_vm_cold_boots_unless_snapshots_are_opted_in() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        let r = resources(2, "4G", "40G");
+        config.windows_snapshot = false;
+        let reason = fast_path_blocker(&config, GuestOs::Windows, &r, DiskFormat::Qcow2).unwrap();
+        assert!(
+            reason.contains(crate::guest::WINDOWS_SNAPSHOT_ENV),
+            "{reason}"
+        );
+
+        config.windows_snapshot = true;
+        let blocker = fast_path_blocker(&config, GuestOs::Windows, &r, DiskFormat::Qcow2);
+        assert_eq!(blocker, None);
     }
 
     #[test]
