@@ -246,3 +246,112 @@ meda stop ubuntu-vm
 # Delete the VM
 meda delete ubuntu-vm
 ```
+
+## Windows Guests (experimental)
+
+meda can boot Windows guests from an image you build and import yourself.
+None of this has been booted on real hardware yet; see
+[What is untested](#what-is-untested) and `docs/spikes/windows-guest.md`.
+
+### How Windows VMs differ
+
+| | Linux image | Windows image |
+|---|---|---|
+| Firmware | `--kernel hypervisor-fw` | `--firmware CLOUDHV.fd` (EDK2 build for Cloud Hypervisor, downloaded and sha256-checked on first Windows VM) |
+| vCPUs | `--cpus boot=N` | `--cpus boot=N,kvm_hyperv=on` |
+| First boot config | cloud-init | Cloudbase-Init reading the same `cidata` ISO |
+| `meda run` | template snapshot fast path | always cold boot (see below) |
+| Network | host tap on the cold path | always the VM's own netns |
+
+The OS comes from the image's `os` metadata. Images without it are Linux,
+so existing images behave as before.
+
+### Building an image
+
+The image must be a UEFI (GPT) Windows install on a raw disk, made with
+QEMU as Cloud Hypervisor's
+[Windows guide](https://github.com/cloud-hypervisor/cloud-hypervisor/blob/main/docs/windows.md)
+describes. `scripts/windows/test-on-kvm-host.sh` does every step below
+unattended; its helper files in `scripts/windows/` are a working example.
+
+1. **virtio-win drivers** from the
+   [virtio-win ISO](https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/archive-virtio/).
+   Load `viostor` during Setup so it sees the virtio-blk disk. Afterwards
+   install `NetKvm` (network), `viorng`, `vioserial` and `Balloon`, for
+   example `pnputil /add-driver E:\NetKvm\2k25\amd64\*.inf /install`.
+2. **OpenSSH Server**: set `sshd` to start automatically, start it once
+   so `C:\ProgramData\ssh` exists, then delete
+   `C:\ProgramData\ssh\ssh_host_*` so every VM makes its own host keys.
+   Keep a firewall rule for TCP 22.
+3. **Turn everything else off**: RDP (`fDenyTSConnections=1`), WinRM, and
+   the File and Printer Sharing firewall rules. meda forwards every port
+   of the VM's netns IP to the guest, so sshd should be the only service
+   listening.
+4. **SAC on the serial console**: `bcdedit /emssettings EMSPORT:1
+   EMSBAUDRATE:115200`, `bcdedit /ems on`, `bcdedit /bootems on`. The
+   serial output lands in the VM dir's `ch.log`.
+5. **Cloudbase-Init** (1.1.9 or newer) with
+   `metadata_services=cloudbaseinit.metadata.services.nocloudservice.NoCloudConfigDriveService`
+   in both `cloudbase-init.conf` and `cloudbase-init-unattend.conf`, and
+   the plugins `SetHostNamePlugin`, `NetworkConfigPlugin` and
+   `UserDataPlugin`. Leave out `CreateUserPlugin` and
+   `SetUserSSHPublicKeysPlugin`, since meda's user-data creates `cirun`.
+   Example: `scripts/windows/cloudbase-init.conf`.
+6. **Sysprep**: `sysprep /generalize /oobe /shutdown
+   /unattend:"C:\Program Files\Cloudbase Solutions\Cloudbase-Init\conf\Unattend.xml"`.
+
+Then import the raw disk:
+
+```bash
+meda create-image win2025 --from-disk windows.raw --os windows
+```
+
+A qcow2 file is refused; convert it first with
+`qemu-img convert -O raw disk.qcow2 windows.raw`.
+
+### Running
+
+```bash
+meda run win2025 --memory 4G --cpus 2          # qcow2 overlay root disk
+meda run win2025 --memory 4G --disk-format raw # full raw copy instead
+meda run win2025 --memory 4G --ssh             # then log in (PowerShell)
+```
+
+meda writes a `cidata` ISO that Cloudbase-Init reads:
+
+- **user-data** (cloud-config) creates `cirun` in Administrators with a
+  random password. It writes meda's public key to
+  `C:\ProgramData\ssh\administrators_authorized_keys`, the only file
+  OpenSSH for Windows reads for administrators, and limits that file's
+  ACL to SYSTEM and Administrators.
+- **network-config** (netplan v2) gives the NIC, matched by MAC, the
+  static address `<subnet>.2/24` and gateway `<subnet>.1`. There is no
+  DHCP.
+- **meta-data** sets the hostname. Cloudbase-Init cuts it to 15
+  characters and may reboot once to apply it.
+
+`meda run` cold-boots every Windows VM and prints the reason. To try the
+snapshot/template fast path, which also allows `meda snapshot` on a
+Windows VM, set `MEDA_EXPERIMENTAL_WINDOWS_SNAPSHOT=1`. With it, the
+template waits up to 900 s for sshd. `--disk-format raw` always
+cold-boots, because template clones are qcow2 overlays.
+
+### What is untested
+
+All of it has only been unit-tested (no KVM where it was written):
+- Booting Windows under Cloud Hypervisor v51.2 with the pinned CLOUDHV.fd.
+- Booting from a qcow2 overlay (`image_type=qcow2,backing_files=on`), the
+  default. Cloud Hypervisor only documents raw for Windows; use
+  `--disk-format raw` if the overlay fails.
+- Cloudbase-Init reading meda's ISO as written: the ISO is attached as a
+  virtio-blk disk, not a CD-ROM, so it relies on Cloudbase-Init's raw-disk
+  ISO scan.
+- Snapshot/restore of a Windows guest.
+- The 900 s template SSH wait.
+
+Known gaps:
+- `meda pull` drops the `os` key: pushed images carry it as an annotation
+  that pull does not read. A pulled Windows image boots as Linux.
+- `meda stop` kills the hypervisor process. For Windows that is a hard
+  power-off, so `create-image --from-vm` captures a dirty NTFS volume.
+- The REST API's run endpoint has no disk-format option.
