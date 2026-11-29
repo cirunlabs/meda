@@ -120,7 +120,7 @@ kill_ours() { # pid
 # Outer phase: host network namespace. Preflight, build, downloads, then the
 # inner phase inside a private netns, then final cleanup.
 ###############################################################################
-TESTNS=""
+TESTNS="${TESTNS:-}" # set by the outer phase for the inner one
 
 outer_cleanup() {
     local rc=$?
