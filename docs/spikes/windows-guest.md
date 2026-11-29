@@ -7,18 +7,30 @@ run of `scripts/windows/test-on-kvm-host.sh` on a Linux KVM host.
 
 ## How to get the answers
 
-On an x86_64 Linux host with `/dev/kvm`, passwordless sudo, ~60 GB free,
-no `tap-*` devices on the host network, and the apt packages
-`qemu-system-x86 qemu-utils ovmf genisoimage`:
+As root, from a checkout, on an x86_64 KVM host with ~60 GB free under
+`/var/lib`, 2x `MEM` + 6 GB free RAM, internet, cargo in root's PATH, and
+the apt packages `qemu-system-x86 qemu-utils ovmf genisoimage sudo`:
 
 ```bash
-scripts/windows/test-on-kvm-host.sh            # keeps downloads for reruns
-scripts/windows/test-on-kvm-host.sh --remove-downloads
+sudo scripts/windows/test-on-kvm-host.sh
 ```
 
-It writes `~/.cache/meda-windows-test/results.md` and prints it at the end.
+It is safe next to a live meda install. It uses its own meda build, HOME,
+SSH key and state under `/var/lib/meda-windows-test`, and runs everything
+after the downloads inside a private network namespace with no uplink. So
+meda's taps, veths, iptables rules and sysctls never touch the host. Per-VM
+netns names are global, so meda runs with `MEDA_NETNS_MUST_BE_NEW=1` and
+refuses to reuse one. The script deletes only netns it watched appear
+during its own runs. Outside its work dir it touches only those netns
+entries and meda's shared `flock` file `/var/run/meda-bootstrap.lock`.
+
+It writes `/var/lib/meda-windows-test/results.md` and prints it at the end.
 Expect about an hour: roughly 7 GB of downloads, a 20 to 40 minute
 unattended install, then three boots.
+
+Untested: nested `ip netns add` / `ip netns exec` from inside the private
+namespace. If meda's netns setup fails there, the first `meda run` reports
+it and the script cleans up.
 
 ## What the script answers
 
@@ -94,10 +106,16 @@ Linux-only, so Windows gets its own user-data.
   (`osconfigdrive/windows.py`), which checks neither the label nor
   `meta-data`. That works only if no other ISO is attached as a disk.
 - The REST API's run endpoint always uses qcow2.
-- `meda run` deletes every host `tap-*` device that is down and not named
-  in its own VM dir (`cleanup_orphaned_tap_devices`). Two meda installs
-  with different `MEDA_VM_DIR`s on one host delete each other's stopped
-  taps. That is why the script refuses to run when the host has taps.
+- `meda run` deletes every `tap-*` device that is down and not named in
+  its own VM dir (`cleanup_orphaned_tap_devices`). Two meda installs with
+  different `MEDA_VM_DIR`s in one network namespace delete each other's
+  stopped taps. The script avoids this by running meda in a private
+  namespace.
+- meda saves `netns.json` before creating the netns, and `meda delete`
+  falls back to recomputing the name from the VM name. A VM whose netns
+  name collides with another install's would destroy that netns on
+  delete. `MEDA_NETNS_MUST_BE_NEW=1` stops the reuse at create time; the
+  delete-side risk remains.
 - Not checked before booting: whether Cloudbase-Init's shipped sysprep
   `Unattend.xml` skips every Windows Server 2025 OOBE screen (it sets
   `SkipMachineOOBE` and no Administrator password). If a screen remains,
