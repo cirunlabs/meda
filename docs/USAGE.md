@@ -315,7 +315,20 @@ A qcow2 file is refused; convert it first with
 meda run win2025 --memory 4G --cpus 2          # qcow2 overlay root disk
 meda run win2025 --memory 4G --disk-format raw # full raw copy instead
 meda run win2025 --memory 4G --ssh             # then log in (PowerShell)
+meda run win2025 --memory 4G --windows-autologon # interactive-mode runner
 ```
+
+Windows runners come in two modes:
+- **Service mode** (default): `cirun` has a random password nobody knows
+  and logs in only over SSH with meda's key. Run the runner as a service.
+- **Interactive mode** (`--windows-autologon`): meda makes a fresh
+  32-character password for this VM and Cloudbase-Init sets up Winlogon
+  auto-login, so `cirun` has a desktop session from first boot. The
+  password is never in the image, logs or command lines, and the host
+  files holding it (`user-data`, `ci.iso`) are mode 0600. Inside the
+  guest it sits in plain text in Winlogon's `DefaultPassword`, as
+  Windows' registry auto-logon requires. Auto-login VMs always
+  cold-boot, because snapshot clones would share one password.
 
 meda writes a `cidata` ISO that Cloudbase-Init reads:
 
