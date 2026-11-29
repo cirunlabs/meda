@@ -482,7 +482,7 @@ build_image() {
     QEMU_PID=""
     stop_tail
     if grep -q 'meda-setup: FAILED' "$serial"; then die "meda-setup.ps1 failed: $(grep 'meda-setup: FAILED' "$serial")"; fi
-    grep -q 'meda-setup: sysprep' "$serial" || install_failed "QEMU exited before meda-setup.ps1 reached sysprep"
+    grep -q 'meda-setup: sysprep: resealed' "$serial" || install_failed "QEMU exited before sysprep resealed the image"
     [[ -z "$setup_start" ]] || result "  - meda-setup.ps1 + sysprep: $((SECONDS - setup_start))s"
     touch "$DISK.done"
     result "- Image build: OK in $((SECONDS - t0))s (QEMU install + setup + sysprep)"

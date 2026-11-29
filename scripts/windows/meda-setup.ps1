@@ -293,20 +293,32 @@ foreach ($pref in @(
 }
 Log 'Defender scanning off'
 
-# The host takes this line as success once QEMU exits. sysprep shuts the
-# machine down when it succeeds; if it returns instead, it failed.
-Log 'sysprep: generalize and shut down'
+# sysprep runs with /quit, exits 0 once the image is generalized, and this
+# script checks the reseal state and powers off itself. The host takes the
+# "sysprep" lines plus QEMU exiting as success.
+Log 'sysprep: generalize'
 $panther = 'C:\Windows\System32\Sysprep\Panther'
 $p = Start-Process C:\Windows\System32\Sysprep\sysprep.exe -PassThru -ArgumentList @(
-    "/generalize", "/oobe", "/shutdown", "/quiet", "/unattend:`"$confDir\Unattend.xml`"")
+    "/generalize", "/oobe", "/quit", "/quiet", "/unattend:`"$confDir\Unattend.xml`"")
 # Progress: the last line of setupact.log. Any line in setuperr.log is a
 # failure; sysprep would otherwise sit there until the budget runs out.
+# Wait-Step throws on a non-zero exit code.
 Wait-Step 'sysprep' 900 $p {
     $err = Get-Content "$panther\setuperr.log" -ErrorAction SilentlyContinue | Select-Object -First 3
     if ($err) { throw "sysprep errors: $($err -join ' / ')" }
     (Get-Content "$panther\setupact.log" -Tail 1 -ErrorAction SilentlyContinue) -replace '\s+', ' '
 }
-# sysprep exited 0; it may leave the power-off to Windows. Give that two
-# minutes, then report it as a failure.
-for ($i = 0; $i -lt 12; $i++) { Log 'sysprep done, waiting for shutdown'; Start-Sleep 10 }
-throw "sysprep exited 0 but the machine did not shut down; see $panther\setupact.log"
+$stateKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State'
+$state = ''
+for ($i = 0; $i -lt 30; $i++) {
+    $state = (Get-ItemProperty $stateKey -ErrorAction SilentlyContinue).ImageState
+    if ($state -eq 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE') { break }
+    Log "sysprep: waiting for reseal, ImageState=$state"
+    Start-Sleep 10
+}
+if ($state -ne 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE') {
+    throw "sysprep exited 0 but ImageState is '$state' after 5 minutes; see $panther\setupact.log"
+}
+Log 'sysprep: resealed, shutting down'
+$port.Close()
+Stop-Computer -Force
