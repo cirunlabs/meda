@@ -269,18 +269,9 @@ async fn run() -> Result<()> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("<vm>");
                 eprintln!("→ ssh cirun@{host}  (VM {vm_name}; keeps running after exit)");
+                let os = guest::GuestOs::of_vm(&config.vm_dir(vm_name));
                 let status = std::process::Command::new("ssh")
-                    .args([
-                        "-i",
-                        "/home/ubuntu/.meda/ssh/id_ed25519",
-                        "-o",
-                        "StrictHostKeyChecking=no",
-                        "-o",
-                        "UserKnownHostsFile=/dev/null",
-                        "-o",
-                        "ConnectTimeout=30",
-                        &format!("cirun@{host}"),
-                    ])
+                    .args(ssh::login_args(&config, host, os))
                     .status();
                 match status {
                     Ok(s) if s.success() => {}

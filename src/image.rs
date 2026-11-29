@@ -1750,7 +1750,7 @@ async fn run_instant_core(
             disk_format: options.disk_format,
         };
         run_from_local(config, &image_ref, &local, tpl_opts, true).await?;
-        wait_template_ssh(config, &template_name).await?;
+        wait_template_ssh(config, &template_name, os.ssh_ready_timeout()).await?;
         crate::snapshot::snapshot(config, &template_name, true).await?;
         vm::stop(config, &template_name, true).await?;
     }
@@ -1934,8 +1934,12 @@ fn image_slug(image_ref: &ImageRef) -> String {
 }
 
 /// Wait for the template VM's SSH to come up (bounded, single-shot
-/// probe per try, 120s total). Used once per image-template build.
-async fn wait_template_ssh(config: &Config, vm_name: &str) -> Result<()> {
+/// probe per try, `timeout` total). Used once per image-template build.
+async fn wait_template_ssh(
+    config: &Config,
+    vm_name: &str,
+    timeout: std::time::Duration,
+) -> Result<()> {
     use std::io::Read;
     use std::net::{SocketAddr, TcpStream};
     use std::time::{Duration, Instant};
@@ -1944,7 +1948,7 @@ async fn wait_template_ssh(config: &Config, vm_name: &str) -> Result<()> {
     let addr: SocketAddr = format!("{ip}:22")
         .parse()
         .map_err(|e| Error::Other(format!("bad template IP {ip}: {e}")))?;
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
             s.set_read_timeout(Some(Duration::from_secs(2))).ok();
@@ -1956,7 +1960,8 @@ async fn wait_template_ssh(config: &Config, vm_name: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(200));
     }
     Err(Error::Other(format!(
-        "template VM {vm_name} never reached SSH within 120s"
+        "template VM {vm_name} never reached SSH within {}s",
+        timeout.as_secs()
     )))
 }
 

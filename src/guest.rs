@@ -162,6 +162,16 @@ ethernets:
         }
     }
 
+    /// How long `meda run` waits for a freshly booted template's sshd.
+    /// The Windows figure covers specialize, Cloudbase-Init and its
+    /// possible hostname reboot; it is an estimate until measured.
+    pub fn ssh_ready_timeout(self) -> std::time::Duration {
+        std::time::Duration::from_secs(match self {
+            GuestOs::Linux => 120,
+            GuestOs::Windows => 900,
+        })
+    }
+
     /// Value written to manifest metadata and VM dirs.
     pub fn as_str(self) -> &'static str {
         match self {
