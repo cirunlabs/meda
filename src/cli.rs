@@ -232,6 +232,11 @@ pub enum Commands {
         #[arg(long)]
         cold: bool,
 
+        /// Root disk format. `raw` copies the image's base disk instead
+        /// of layering a qcow2 overlay on it, and always cold-boots.
+        #[arg(long, value_enum, default_value_t = crate::util::DiskFormat::Qcow2)]
+        disk_format: crate::util::DiskFormat,
+
         /// After the VM is ready, exec into it with ssh. The VM
         /// keeps running after you exit the shell; clean it up
         /// with `meda delete <vm_name>`.

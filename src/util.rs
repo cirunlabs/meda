@@ -343,14 +343,54 @@ pub fn cpus_flag_value<T: std::fmt::Display>(boot: T, has_devices: bool) -> Stri
     }
 }
 
-/// Build the cloud-hypervisor `--disk` flag for a VM's rootfs and cloud-init
-/// ISO. Every disk names its `image_type`: cloud-hypervisor v54+ refuses to
-/// start without it. Shared by the VM and image start-script builders.
-pub fn disk_flags(vm_dir: &Path) -> String {
-    let d = vm_dir.display();
-    format!(
-        "--disk path={d}/rootfs.qcow2,image_type=qcow2,backing_files=on path=\"{d}/ci.iso\",image_type=raw"
-    )
+/// How a VM's root disk is stored in its VM dir.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum DiskFormat {
+    /// `rootfs.qcow2`, an overlay whose backing file is the image's raw
+    /// base disk. Instant to create; only written blocks take space.
+    #[default]
+    Qcow2,
+    /// `rootfs.raw`, a full sparse copy of the base disk. Cloud
+    /// Hypervisor's Windows guide documents only raw disks, so this is
+    /// the fallback if qcow2 overlays turn out not to work for Windows.
+    /// Cold boot only: the template/clone fast path layers qcow2 overlays.
+    Raw,
+}
+
+impl DiskFormat {
+    /// Create the VM's root disk in `vm_dir` from the raw `base` disk.
+    /// `size` grows the virtual disk; the guest extends its own partition.
+    pub fn create_rootfs(self, base: &Path, vm_dir: &Path, size: Option<&str>) -> Result<()> {
+        match self {
+            DiskFormat::Qcow2 => create_qcow2_overlay(base, &vm_dir.join("rootfs.qcow2"), size),
+            DiskFormat::Raw => {
+                let rootfs = vm_dir.join("rootfs.raw");
+                copy_sparse(base, &rootfs)?;
+                if let Some(size) = size {
+                    // Grow the file only, like the qcow2 overlay's larger
+                    // virtual size; the partition table is left alone.
+                    run_command(
+                        "qemu-img",
+                        &["resize", "-f", "raw", rootfs.to_str().unwrap(), size],
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Build the cloud-hypervisor `--disk` flag for a VM's rootfs and
+    /// cloud-init ISO. Every disk names its `image_type`: cloud-hypervisor
+    /// v54+ refuses to start without it. Shared by the VM and image
+    /// start-script builders.
+    pub fn disk_flags(self, vm_dir: &Path) -> String {
+        let d = vm_dir.display();
+        let rootfs = match self {
+            DiskFormat::Qcow2 => format!("path={d}/rootfs.qcow2,image_type=qcow2,backing_files=on"),
+            DiskFormat::Raw => format!("path={d}/rootfs.raw,image_type=raw"),
+        };
+        format!("--disk {rootfs} path=\"{d}/ci.iso\",image_type=raw")
+    }
 }
 
 /// Build the cloud-hypervisor `--device path=...` VFIO passthrough section for
@@ -579,7 +619,7 @@ mod tests {
 
     #[test]
     fn disk_flags_declare_image_type_for_every_disk() {
-        let flags = disk_flags(Path::new("/vms/a"));
+        let flags = DiskFormat::Qcow2.disk_flags(Path::new("/vms/a"));
         let disks: Vec<&str> = flags
             .strip_prefix("--disk ")
             .expect(&flags)
@@ -590,6 +630,32 @@ mod tests {
         assert!(disks[0].contains("image_type=qcow2"), "{flags}");
         assert!(disks[1].contains("/vms/a/ci.iso"), "{flags}");
         assert!(disks[1].contains("image_type=raw"), "{flags}");
+    }
+
+    #[test]
+    fn raw_disk_flags_boot_the_raw_rootfs_without_backing_files() {
+        let flags = DiskFormat::Raw.disk_flags(Path::new("/vms/a"));
+        assert_eq!(
+            flags,
+            "--disk path=/vms/a/rootfs.raw,image_type=raw path=\"/vms/a/ci.iso\",image_type=raw"
+        );
+    }
+
+    #[test]
+    fn raw_rootfs_is_a_copy_of_the_base_disk() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("base.raw");
+        fs::write(&base, b"base disk").unwrap();
+        let vm_dir = tmp.path().join("vm");
+        fs::create_dir_all(&vm_dir).unwrap();
+
+        DiskFormat::Raw.create_rootfs(&base, &vm_dir, None).unwrap();
+
+        assert_eq!(fs::read(vm_dir.join("rootfs.raw")).unwrap(), b"base disk");
+        assert!(!vm_dir.join("rootfs.qcow2").exists());
+        // The VM writes to its own copy, never to the image's base disk.
+        fs::write(vm_dir.join("rootfs.raw"), b"guest wrote").unwrap();
+        assert_eq!(fs::read(&base).unwrap(), b"base disk");
     }
 
     #[test]

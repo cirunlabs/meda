@@ -814,6 +814,7 @@ pub async fn run_from_image(
         user_data_path: request.user_data.as_deref(),
         no_start: request.no_start,
         resources,
+        disk_format: crate::util::DiskFormat::default(),
     };
 
     // The CLI's `meda run` defaults to the snapshot/restore fast path

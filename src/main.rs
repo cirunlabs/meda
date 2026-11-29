@@ -234,6 +234,7 @@ async fn run() -> Result<()> {
             disk,
             device,
             cold,
+            disk_format,
             ssh,
         } => {
             let resources = vm::VmResources::from_config_with_overrides(
@@ -250,6 +251,7 @@ async fn run() -> Result<()> {
                 user_data_path: user_data.as_deref(),
                 no_start,
                 resources,
+                disk_format,
             };
             // `run_instant` allocates a timestamped VM name when
             // none is provided. With --ssh we need to know that

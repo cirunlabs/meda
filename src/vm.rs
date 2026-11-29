@@ -363,7 +363,7 @@ fi
 sudo chmod 0666 "{vmdir}/api.sock" 2>/dev/null || true
 "#,
         vmdir = vm_dir.display(),
-        disk = crate::util::disk_flags(&vm_dir),
+        disk = crate::util::DiskFormat::Qcow2.disk_flags(&vm_dir),
         netns = netns_spec.netns,
         ch = config.ch_bin.display(),
         boot = crate::guest::GuestOs::Linux.boot_flags(

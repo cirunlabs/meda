@@ -18,6 +18,7 @@ pub struct RunOptions<'a> {
     pub user_data_path: Option<&'a str>,
     pub no_start: bool,
     pub resources: crate::vm::VmResources,
+    pub disk_format: crate::util::DiskFormat,
 }
 
 /// Whether `run` should take the legacy cold-boot path instead of the
@@ -1690,13 +1691,11 @@ async fn run_instant_core(
 
     let slug = image_slug(&image_ref);
 
-    // VFIO passthrough devices cannot survive snapshot/restore: cloud-
-    // hypervisor fails to re-register the device BARs on restore
-    // ("bar 0 already used"). So a VM that requests devices skips the
-    // template/snapshot/clone fast path entirely and boots fresh from the
-    // image with the device attached. Slower first boot, but the only path
-    // that works for GPU passthrough.
-    if !options.resources.devices.is_empty() {
+    // A VM the fast path cannot serve skips the template/snapshot/clone
+    // path entirely and boots fresh from the image. Slower, but the only
+    // path that works for it.
+    if let Some(reason) = fast_path_blocker(&options.resources, options.disk_format) {
+        eprintln!("meda run: cold-booting because {reason}");
         let instance = match options.vm_name {
             Some(n) => n.to_string(),
             None => format!(
@@ -1716,6 +1715,7 @@ async fn run_instant_core(
             user_data_path: Some(user_data_path.to_str().unwrap()),
             no_start: false,
             resources: options.resources.clone(),
+            disk_format: options.disk_format,
         };
         run_from_local(config, &image_ref, &local, inst_opts, true).await?;
         // Fresh-boot uses host-scoped tap networking, not the netns/veth
@@ -1746,6 +1746,7 @@ async fn run_instant_core(
             user_data_path: Some(user_data_path.to_str().unwrap()),
             no_start: false,
             resources: options.resources.clone(),
+            disk_format: options.disk_format,
         };
         run_from_local(config, &image_ref, &local, tpl_opts, true).await?;
         wait_template_ssh(config, &template_name).await?;
@@ -1777,6 +1778,25 @@ async fn run_instant_core(
         "netns": netns_spec.netns,
         "template": template_name,
     }))
+}
+
+/// Why `meda run` must cold-boot a fresh VM instead of restoring a clone
+/// of the image's template snapshot, or None when the fast path applies.
+pub fn fast_path_blocker(
+    resources: &crate::vm::VmResources,
+    disk_format: crate::util::DiskFormat,
+) -> Option<String> {
+    // VFIO passthrough devices cannot survive snapshot/restore: cloud-
+    // hypervisor fails to re-register the device BARs on restore
+    // ("bar 0 already used").
+    if !resources.devices.is_empty() {
+        return Some("VFIO devices do not survive snapshot/restore".to_string());
+    }
+    // Clones are qcow2 overlays on the template's qcow2 rootfs.
+    if disk_format == crate::util::DiskFormat::Raw {
+        return Some("the template fast path needs a qcow2 root disk, not raw".to_string());
+    }
+    None
 }
 
 /// What `meda run` should do about the hidden template for one image
@@ -2034,10 +2054,10 @@ async fn run_from_local(
 
     // Overlay the immutable store copy of the image, never the tag path.
     let source_image = local.base_image()?;
-    let vm_rootfs = vm_dir.join("rootfs.qcow2");
     if !json {
         info!(
-            "Creating qcow2 overlay (backing: {})",
+            "Creating {:?} root disk (base: {})",
+            options.disk_format,
             source_image.display()
         );
     }
@@ -2048,7 +2068,9 @@ async fn run_from_local(
     } else {
         None
     };
-    crate::util::create_qcow2_overlay(&source_image, &vm_rootfs, overlay_size)?;
+    options
+        .disk_format
+        .create_rootfs(&source_image, &vm_dir, overlay_size)?;
     crate::image_store::record_vm_image(&vm_dir, local)?;
     os.record(&vm_dir)?;
 
@@ -2211,7 +2233,7 @@ fi
             &options.resources.memory,
             !options.resources.devices.is_empty(),
         ),
-        crate::util::disk_flags(&vm_dir),
+        options.disk_format.disk_flags(&vm_dir),
         tap_name,
         mac,
         device_section,
@@ -2273,6 +2295,26 @@ mod tests {
     use super::*;
     use std::env;
     use tempfile::TempDir;
+
+    #[test]
+    fn plain_qcow2_vm_takes_the_fast_path() {
+        let r = resources(2, "1024M", "10G");
+        assert_eq!(fast_path_blocker(&r, crate::util::DiskFormat::Qcow2), None);
+    }
+
+    #[test]
+    fn raw_disk_vm_cold_boots_and_says_why() {
+        let r = resources(2, "1024M", "10G");
+        let reason = fast_path_blocker(&r, crate::util::DiskFormat::Raw).unwrap();
+        assert!(reason.contains("raw"), "{reason}");
+    }
+
+    #[test]
+    fn vm_with_devices_cold_boots() {
+        let mut r = resources(2, "1024M", "10G");
+        r.devices = vec!["/sys/bus/pci/devices/0000:01:00.0".to_string()];
+        assert!(fast_path_blocker(&r, crate::util::DiskFormat::Qcow2).is_some());
+    }
 
     #[test]
     fn test_use_cold_boot() {
