@@ -301,7 +301,13 @@ unattended; its helper files in `scripts/windows/` are a working example.
 6. **CI tools**: Git for Windows (pinned, sha256-checked; installed with
    the same options as GitHub's runner images, on PATH, `safe.directory
    *`, long paths). The build fails if the in-box `tar.exe` or Windows
-   PowerShell 5.1 is missing.
+   PowerShell 5.1 is missing. PowerShell 7 (pinned, on PATH), so
+   `@actions/tool-cache` unzips with pwsh instead of `Expand-Archive`.
+   A runner tool cache at `C:\actions-runner\_work\_tool`
+   (`RUNNER_TOOL_CACHE`, machine-wide) with Go pre-seeded, so
+   `actions/setup-go` for that version is a cache hit. Defender real-time
+   scanning is off and the CI paths are excluded, as on GitHub's runner
+   images; the image is ephemeral CI only.
 7. **Console auto-logon prerequisites** (Server Core): local passwords
    never expire, no logon banner, no Ctrl+Alt+Del or idle lock, sconfig
    not launched at logon. A provisioner that sets `AutoAdminLogon`,

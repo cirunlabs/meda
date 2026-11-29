@@ -273,15 +273,16 @@ $confDir = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\conf'
 $conf = Get-Content (Join-Path $cfg 'cloudbase-init.conf') -Raw
 # First boot has two Cloudbase-Init runs, the specialize pass and the
 # service, and on a real host they overlapped. They get disjoint work so
-# neither reboots under the other: specialize only sets the hostname
-# (Windows reboots after specialize anyway); the service applies network
-# config and user-data.
+# neither reboots under the other: specialize only extends the system
+# volume; the service applies network config and user-data. No run sets
+# the hostname: renaming the machine while the service created the user
+# broke user creation ("Failed to get user info", seen on a real host).
 $service = $conf -replace '(?m)^plugins=.*$', 'plugins=cloudbaseinit.plugins.common.networkconfig.NetworkConfigPlugin,cloudbaseinit.plugins.common.userdata.UserDataPlugin'
 Set-Content -Path (Join-Path $confDir 'cloudbase-init.conf') -Value $service
 # The specialize run must not reboot or stop the service itself. It logs
 # to COM1 so the host sees first-boot progress; the service run leaves
 # COM1 to the meda-boot status task.
-$unattend = ($conf -replace '(?m)^plugins=.*$', 'plugins=cloudbaseinit.plugins.common.sethostname.SetHostNamePlugin') `
+$unattend = ($conf -replace '(?m)^plugins=.*$', 'plugins=cloudbaseinit.plugins.windows.extendvolumes.ExtendVolumesPlugin') `
     -replace 'allow_reboot=true', "allow_reboot=false`r`nstop_service_on_exit=false`r`nlogging_serial_port_settings=COM1,115200,N,8"
 Set-Content -Path (Join-Path $confDir 'cloudbase-init-unattend.conf') -Value $unattend
 foreach ($f in 'cloudbase-init.conf', 'cloudbase-init-unattend.conf') {
@@ -350,6 +351,18 @@ foreach ($pref in @(
         @{ExclusionPath = @('C:\')})) {
     try { Set-MpPreference @pref -ErrorAction Stop } catch { Log "WARN: Set-MpPreference $($pref.Keys): $_" }
 }
+# Explicit exclusions for the CI paths too, in case real-time scanning is
+# switched back on (exclusions still apply then): the runner, its work and
+# tool cache, temp dirs and Go's build and module caches.
+foreach ($x in 'C:\actions-runner', 'C:\r', "$env:SystemRoot\Temp", 'C:\Users\cirun\AppData\Local\Temp',
+               'C:\Users\cirun\AppData\Local\go-build', 'C:\Users\cirun\go',
+               "$env:SystemRoot\ServiceProfiles\NetworkService\AppData\Local") {
+    try { Add-MpPreference -ExclusionPath $x -ErrorAction Stop } catch { Log "WARN: Defender exclusion $x : $_" }
+}
+try {
+    $mp = Get-MpComputerStatus -ErrorAction Stop
+    Log "Defender: real-time protection enabled=$($mp.RealTimeProtectionEnabled)"
+} catch { Log "WARN: Get-MpComputerStatus: $_" }
 Log 'Defender scanning off'
 
 # Git for Windows, installed the way GitHub's runner images do
@@ -396,6 +409,47 @@ Set-Reg "$cv\Policies\System" DisableCAD 1
 Set-Reg "$cv\Policies\System" InactivityTimeoutSecs 0
 try { Set-SConfig -AutoLaunch $false -ErrorAction Stop } catch { Log "WARN: Set-SConfig: $_" }
 Log 'console auto-logon prerequisites set'
+
+# PowerShell 7 on the machine PATH: @actions/tool-cache unzips with pwsh
+# (ZipFile.ExtractToDirectory) when it finds it, which is much faster than
+# Windows PowerShell 5.1's Expand-Archive.
+$pwshMsi = Join-Path $cfg 'PowerShell-x64.msi'
+Log "installing $pwshMsi"
+$p = Start-Process msiexec.exe -PassThru -ArgumentList @(
+    '/i', "`"$pwshMsi`"", '/qn', '/l*v', 'C:\pwsh-install.log',
+    'ADD_PATH=1', 'REGISTER_MANIFEST=1', 'USE_MU=0', 'ENABLE_MU=0',
+    'ENABLE_PSREMOTING=0', 'DISABLE_TELEMETRY=1', 'ADD_EXPLORER_CONTEXT_MENU_OPENPOWERSHELL=0')
+Wait-Step 'PowerShell 7 install' 300 $p
+$pwsh = 'C:\Program Files\PowerShell\7\pwsh.exe'
+if (-not (Test-Path $pwsh)) { throw "PowerShell 7 installed but $pwsh is missing" }
+Log "pwsh: $(& $pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()')"
+
+# Runner tool cache with Go pre-seeded, so actions/setup-go finds it
+# instead of downloading and unzipping. Layout from @actions/tool-cache:
+# <cache>\go\<version>\x64 plus an empty <cache>\go\<version>\x64.complete.
+# RUNNER_TOOL_CACHE is what the runner uses for the cache (it falls back
+# to _work\_tool under its own install dir), so the cache is found
+# wherever the runner is installed.
+$toolCache = 'C:\actions-runner\_work\_tool'
+$goVersion = (Get-Content (Join-Path $cfg 'go-version.txt') -Raw).Trim()
+$goDir = Join-Path $toolCache "go\$goVersion\x64"
+$unpack = 'C:\meda-go-unpack'
+New-Item -ItemType Directory -Force -Path $unpack, (Split-Path $goDir) | Out-Null
+$t = Get-Date
+Run "$env:SystemRoot\System32\tar.exe" @('-xf', (Join-Path $cfg 'go.zip'), '-C', $unpack)
+if (Test-Path $goDir) { Remove-Item -Recurse -Force $goDir }
+Move-Item (Join-Path $unpack 'go') $goDir
+Remove-Item -Recurse -Force $unpack
+New-Item -ItemType File -Force -Path "$goDir.complete" | Out-Null
+$goOut = & (Join-Path $goDir 'bin\go.exe') version
+if ($goOut -notlike "go version go$goVersion windows/amd64*") { throw "seeded Go reports '$goOut'" }
+Log "tool cache: $goOut at $goDir ($([int]((Get-Date) - $t).TotalSeconds)s)"
+foreach ($v in 'RUNNER_TOOL_CACHE', 'AGENT_TOOLSDIRECTORY') {
+    [Environment]::SetEnvironmentVariable($v, $toolCache, 'Machine')
+}
+# Runners may run as other accounts (a service as NETWORK SERVICE); all
+# users may add tools to the cache.
+Run icacls.exe @($toolCache, '/grant', '*S-1-5-32-545:(OI)(CI)M', '/T', '/Q')
 Checkpoint 'configured'
 }
 
@@ -407,6 +461,13 @@ foreach ($f in $cbiExe, "$confDir\cloudbase-init.conf", "$confDir\cloudbase-init
 }
 # Image VMs must not run the build stages; boot status reporting starts.
 Unregister-ScheduledTask -TaskName 'meda-stage' -Confirm:$false
+# The build's one-time autologon leaves AutoLogonCount=0, which makes
+# Winlogon ignore AutoAdminLogon later (seen on a real host).
+Remove-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' -Name AutoLogonCount -ErrorAction SilentlyContinue
+if ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon').PSObject.Properties.Name -contains 'AutoLogonCount') {
+    throw 'AutoLogonCount is still set'
+}
+Log 'AutoLogonCount removed'
 Enable-ScheduledTask -TaskName 'meda-boot-status' | Out-Null
 Remove-Item -Force -ErrorAction SilentlyContinue C:\meda-setup.log
 

@@ -107,6 +107,14 @@ CBI_SHA256='ffbf80515a7311ed00800276a6af7aab23b41d7acf13e79ce3d2d56844f638f7'
 # checksum table in the release notes.
 GIT_URL='https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/Git-2.56.1-64-bit.exe'
 GIT_SHA256='c330c72e10b408cc39994bfefdb63542b0d93d21699325c3e0bd874af8a5a559'
+# PowerShell 7; matches GitHub's asset digest and the release's
+# hashes.sha256 file.
+PWSH_URL='https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/PowerShell-7.6.10-win-x64.msi'
+PWSH_SHA256='7d8daea48b450d4d62fcd1ac4d6faa7ac2db5e11aba5061ee81b7496adca8c07'
+# Go for the runner tool cache; sha256 from go.dev's download index.
+GO_VERSION=1.26.11
+GO_URL="https://go.dev/dl/go${GO_VERSION}.windows-amd64.zip"
+GO_SHA256='71ae086f0137e665f855a811cc119152b6a783e0bbc1b906e709f46d80141eb0'
 # meda downloads oras at bootstrap without a pin; the namespace has no
 # internet, so it is fetched here against oras' published checksums file.
 ORAS_URL='https://github.com/oras-project/oras/releases/download/v1.2.3/oras_1.2.3_linux_amd64.tar.gz'
@@ -288,6 +296,8 @@ outer_main() {
         if $fresh || ! checkpoint_reached sealed; then
             fetch "$CBI_URL" "$CBI_SHA256" "$DL/CloudbaseInitSetup_x64.msi"
             fetch "$GIT_URL" "$GIT_SHA256" "$DL/Git-64-bit.exe"
+            fetch "$PWSH_URL" "$PWSH_SHA256" "$DL/PowerShell-x64.msi"
+            fetch "$GO_URL" "$GO_SHA256" "$DL/go.zip"
         fi
     fi
     seed_meda_assets
@@ -456,7 +466,7 @@ stage_inputs() { # installed|configured|sealed
         if [[ $1 != installed ]]; then
             section "$c" "$z"
             cat "$HERE/cloudbase-init.conf"
-            echo "$CBI_SHA256 $GIT_SHA256"
+            echo "$CBI_SHA256 $GIT_SHA256 $PWSH_SHA256 $GO_VERSION $GO_SHA256"
         fi
         if [[ $1 == sealed ]]; then
             section "$z" ""
@@ -511,7 +521,9 @@ checkpoint_reached() { # name
 make_config_iso() { # stage
     local stage=$1 cfg="$BUILD/config"
     rm -rf "$cfg"; mkdir -p "$cfg"
-    cp "$HERE/meda-setup.ps1" "$HERE/cloudbase-init.conf" "$DL/CloudbaseInitSetup_x64.msi" "$DL/Git-64-bit.exe" "$cfg/"
+    cp "$HERE/meda-setup.ps1" "$HERE/cloudbase-init.conf" "$DL/CloudbaseInitSetup_x64.msi" "$DL/Git-64-bit.exe" \
+        "$DL/PowerShell-x64.msi" "$DL/go.zip" "$cfg/"
+    echo "$GO_VERSION" >"$cfg/go-version.txt"
     echo "$WIN_DRV" >"$cfg/win-drv.txt"
     echo "$stage" >"$cfg/stage.txt"
     if [[ $stage == prepare ]]; then
@@ -745,6 +757,11 @@ inspect_guest() { # name host label
         "powershell=" + $PSVersionTable.PSVersion
         "tar=" + ((tar.exe --version 2>&1 | Select-Object -First 1) -join "")
         "git=" + ((git --version 2>&1) -join "")
+        "pwsh=" + ((pwsh -NoProfile -Command "`$PSVersionTable.PSVersion.ToString()" 2>&1) -join "")
+        "tool_cache=" + [Environment]::GetEnvironmentVariable("RUNNER_TOOL_CACHE", "Machine")
+        "go_cached=" + ((Get-ChildItem "C:\actions-runner\_work\_tool\go" -Filter *.complete -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) -join ",")
+        "defender_realtime=" + (Get-MpComputerStatus -ErrorAction SilentlyContinue).RealTimeProtectionEnabled
+        "autologon_count=" + ((Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon").AutoLogonCount)
     ' 2>&1) || out="ssh command failed: $out"
     printf '%s\n' "$out" | sed "s/^/[$label guest] /"
     # Guest clock against the host's: a restored clone wakes up with the
@@ -781,6 +798,30 @@ inspect_guest() { # name host label
 ps_stdin() { # host  (script on stdin)
     ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o ConnectTimeout=5 -o LogLevel=ERROR "cirun@$1" powershell -NoProfile -NonInteractive -Command -
+}
+
+# What a cache miss costs actions/setup-go: unzipping Go. Timed with Windows
+# PowerShell 5.1's Expand-Archive (what @actions/tool-cache falls back to)
+# and with pwsh's ZipFile (what it uses when pwsh is on PATH), under the
+# image's Defender settings. A cache hit skips both.
+unzip_bench() { # host
+    local host=$1 out
+    log "unzip benchmark: go${GO_VERSION} zip, Expand-Archive vs pwsh"
+    if ! scp -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o LogLevel=ERROR "$DL/go.zip" "cirun@$host:C:/Windows/Temp/meda-bench-go.zip"; then
+        result "  - unzip benchmark: FAIL, could not copy the Go zip into the guest"
+        return
+    fi
+    out=$(ps_cmd "$host" '
+        $zip = "C:\Windows\Temp\meda-bench-go.zip"
+        Remove-Item -Recurse -Force C:\Windows\Temp\b5, C:\Windows\Temp\b7 -ErrorAction SilentlyContinue
+        $t = Measure-Command { Expand-Archive -LiteralPath $zip -DestinationPath C:\Windows\Temp\b5 -Force }
+        "expand_archive_s=" + [int]$t.TotalSeconds
+        $t = Measure-Command { pwsh -NoProfile -Command { param($z, $d) [IO.Compression.ZipFile]::ExtractToDirectory($z, $d, $true) } -args $zip, "C:\Windows\Temp\b7" }
+        "pwsh_zipfile_s=" + [int]$t.TotalSeconds
+        Remove-Item -Recurse -Force C:\Windows\Temp\b5, C:\Windows\Temp\b7, $zip -ErrorAction SilentlyContinue
+    ' 2>&1 | tr -d '\r') || out="benchmark failed: $out"
+    result "  - unzip benchmark (go${GO_VERSION}): $(echo $out)"
 }
 
 # The provisioning flow for interactive runners: set a password and the
@@ -866,6 +907,7 @@ cold_boot() { # label disk-format [extra meda run args]
             return
         fi
         inspect_guest "$name" "$host" "$label"
+        [[ $label != qcow2 ]] || unzip_bench "$host"
         [[ $label != qcow2 ]] || console_check "$name" "$host"
     else
         stop_tail
