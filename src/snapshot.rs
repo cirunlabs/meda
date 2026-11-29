@@ -81,6 +81,19 @@ pub async fn snapshot(config: &Config, name: &str, json: bool) -> Result<()> {
     snap_result?;
     resume_result?;
 
+    let mem = snap_dir.join("memory-ranges");
+    if mem.exists() {
+        match punch_zero_pages(&mem) {
+            Ok(n) => info!(
+                "punched {} MiB of zero pages out of {}",
+                n >> 20,
+                mem.display()
+            ),
+            // The snapshot is still valid, just fully resident on restore.
+            Err(e) => log::warn!("could not punch zero pages out of {}: {e}", mem.display()),
+        }
+    }
+
     if json {
         println!(
             "{}",
@@ -94,6 +107,59 @@ pub async fn snapshot(config: &Config, name: &str, json: bool) -> Result<()> {
         info!("snapshot written to {}", snap_dir.display());
     }
     Ok(())
+}
+
+/// Punch every all-zero 4 KiB page of a snapshot's memory-ranges file
+/// out as a hole. cloud-hypervisor writes guest RAM densely, zero pages
+/// included, and restore skips holes, so a clone never allocates host
+/// memory for pages that were zero (free) in the guest when the snapshot
+/// was taken. Content reads back unchanged. Returns the bytes punched.
+pub fn punch_zero_pages(path: &Path) -> Result<u64> {
+    use nix::fcntl::{fallocate, FallocateFlags};
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::AsRawFd;
+
+    const PAGE: usize = 4096;
+    const ZERO: &[u8] = &[0; PAGE];
+    let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let len = file.metadata()?.len();
+    let mut buf = vec![0u8; 256 * PAGE];
+    let mut punched = 0u64;
+    // Start of the current run of zero pages, if any.
+    let mut run: Option<u64> = None;
+    let mut punch = |start: u64, end: u64| -> Result<()> {
+        fallocate(
+            file.as_raw_fd(),
+            FallocateFlags::FALLOC_FL_PUNCH_HOLE | FallocateFlags::FALLOC_FL_KEEP_SIZE,
+            start as i64,
+            (end - start) as i64,
+        )
+        .map_err(|e| Error::Other(format!("punch hole in {}: {e}", path.display())))?;
+        punched += end - start;
+        Ok(())
+    };
+    let mut off = 0u64;
+    while off < len {
+        let n = buf.len().min((len - off) as usize);
+        file.read_exact_at(&mut buf[..n], off)?;
+        for (i, page) in buf[..n].chunks(PAGE).enumerate() {
+            let at = off + (i * PAGE) as u64;
+            let zero = page == ZERO;
+            match (zero, run) {
+                (true, None) => run = Some(at),
+                (false, Some(start)) => {
+                    punch(start, at)?;
+                    run = None;
+                }
+                _ => {}
+            }
+        }
+        off += n as u64;
+    }
+    if let Some(start) = run {
+        punch(start, off)?;
+    }
+    Ok(punched)
 }
 
 /// Restore-in-place: the VM must already exist on disk (snapshot taken
@@ -163,17 +229,9 @@ pub async fn restore(config: &Config, name: &str, json: bool) -> Result<()> {
             "--api-socket",
             &format!("path={}", sock.display()),
             "--restore",
-            // prefault=off: pages are mapped lazily on first guest
-            // access instead of being forced into RAM at restore
-            // time. Critical for concurrent launches: with 50 VMs
-            // booting in parallel, prefault=on would spike to
-            // `n_vms * guest_mem_size` of anon-page allocation
-            // simultaneously (guaranteed OOM on modest hosts). With
-            // prefault off, each VM only pages in what it actually
-            // touches (~100-200 MB for an idle runner), so host
-            // RSS scales with the *working set*, not the provisioned
-            // guest RAM. Single-VM SSH latency is marginally higher
-            // on the first access, but it's well under a second.
+            // cloud-hypervisor (v52+) reads only the data extents of
+            // memory-ranges into guest RAM and leaves holes untouched, so
+            // the zero pages `snapshot` punched out are never resident.
             &format!("source_url={restore_url}"),
         ])
         .stdin(Stdio::null())
@@ -349,11 +407,10 @@ pub async fn clone_template(
     let dst_snap = dst.join(SNAPSHOT_DIR);
     fs::create_dir_all(&dst_snap)?;
     // state.json is ~70KB — copy verbatim. memory-ranges is the big one
-    // (~=guest RAM, e.g. 512MB). CH mmaps it MAP_PRIVATE on restore, so
-    // the guest writes land in per-VM anonymous pages instead of the
-    // backing file. Hardlinking template→clone therefore shares storage
-    // with zero risk of cross-VM contamination, and cuts ~400ms off the
-    // clone cost on ext4 (no reflink support on this filesystem).
+    // (~=guest RAM, e.g. 512MB, mostly holes). restore only reads it, so
+    // hardlinking template→clone shares storage with zero risk of
+    // cross-VM contamination, and cuts ~400ms off the clone cost on ext4
+    // (no reflink support on this filesystem).
     let src_state = src_snap.join("state.json");
     if src_state.exists() {
         fs::copy(&src_state, dst_snap.join("state.json"))?;
@@ -532,6 +589,29 @@ fn dir_size(path: &Path) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_pages_of_a_memory_file_become_holes_and_content_is_kept() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("memory-ranges");
+        let page = 4096;
+        let mut content = vec![0u8; 64 * page + 100];
+        content[0] = 1; // page 0: data
+        content[40 * page - 1] = 7; // last byte of page 39: data
+        fs::write(&path, &content).unwrap();
+        let before = fs::metadata(&path).unwrap().blocks();
+
+        punch_zero_pages(&path).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), content);
+        let after = fs::metadata(&path).unwrap().blocks();
+        // 512-byte blocks: only pages 0 and 39 (plus the tail) stay allocated.
+        assert!(
+            after * 512 <= 4 * page as u64,
+            "before={before} after={after}"
+        );
+    }
 
     #[test]
     fn dir_size_empty() {

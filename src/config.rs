@@ -15,13 +15,13 @@ pub const FIRMWARE: PinnedBinary = PinnedBinary {
 };
 
 pub const CLOUD_HYPERVISOR: PinnedBinary = PinnedBinary {
-    url: "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v51.2/cloud-hypervisor-static",
-    sha256: "74db277a5c6bce0631ea9dfc3c8edccd0a499627ebb204d97b66c6d39f0036fd",
+    url: "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.1/cloud-hypervisor-static",
+    sha256: "f9ffb9646783233d1f0fb09e77db1fca66499d1041e63bc011b90683c0d49933",
 };
 
 pub const CH_REMOTE: PinnedBinary = PinnedBinary {
-    url: "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v51.2/ch-remote-static",
-    sha256: "bb714d67dbf14a9be1b602eebd5c368fc7cf985b908126dc1835c357426daeec",
+    url: "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v54.1/ch-remote-static",
+    sha256: "06c111b691ee085c0392e6d53f6600131e425e54669546dd0f2c40bdedc8e5ce",
 };
 
 #[derive(Clone)]
