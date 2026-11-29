@@ -324,6 +324,7 @@ pub async fn create(
             disk: crate::util::DiskFormat::Qcow2.disk_flags(&vm_dir),
             tap: tap_name.clone(),
             mac: mac.clone(),
+            net_opts: crate::guest::GuestOs::Linux.net_flags().to_string(),
             devices: crate::util::device_flags(&resources.devices),
         },
     );
@@ -360,6 +361,8 @@ pub struct ChArgs {
     pub disk: String,
     pub tap: String,
     pub mac: String,
+    /// From [`crate::guest::GuestOs::net_flags`].
+    pub net_opts: String,
     /// From [`crate::util::device_flags`].
     pub devices: String,
 }
@@ -387,7 +390,7 @@ sudo bash -c '
     {boot} \
     --memory {mem} \
     {disk} \
-    --net tap={tap},mac={mac} \
+    --net tap={tap},mac={mac}{netopts} \
     --rng src=/dev/urandom{devsec} \
     > "{vmdir}/ch.log" 2>&1 &
   echo $! > "{vmdir}/pid"
@@ -412,6 +415,7 @@ sudo chmod 0666 "{vmdir}/api.sock" 2>/dev/null || true
         disk = args.disk,
         tap = args.tap,
         mac = args.mac,
+        netopts = args.net_opts,
         devsec = args.devices,
     )
 }
@@ -1184,6 +1188,7 @@ mod tests {
                 disk: crate::util::DiskFormat::Raw.disk_flags(&vm_dir),
                 tap: "tap-1".to_string(),
                 mac: "52:54:00:aa:bb:cc".to_string(),
+                net_opts: crate::guest::GuestOs::Windows.net_flags().to_string(),
                 devices: String::new(),
             },
         );
@@ -1193,7 +1198,10 @@ mod tests {
         assert!(script.contains("kvm_hyperv=on"), "{script}");
         assert!(script.contains("rootfs.raw,image_type=raw"), "{script}");
         assert!(
-            script.contains("--net tap=tap-1,mac=52:54:00:aa:bb:cc"),
+            script.contains(&format!(
+                "--net tap=tap-1,mac=52:54:00:aa:bb:cc{} \\",
+                crate::guest::GuestOs::Windows.net_flags()
+            )),
             "{script}"
         );
         assert!(!script.contains("--kernel"), "{script}");

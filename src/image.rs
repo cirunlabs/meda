@@ -2257,6 +2257,7 @@ async fn run_from_local(
                 disk: options.disk_format.disk_flags(&vm_dir),
                 tap: tap_name.clone(),
                 mac: mac.clone(),
+                net_opts: os.net_flags().to_string(),
                 devices: crate::util::device_flags(&options.resources.devices),
             },
         )

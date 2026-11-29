@@ -53,6 +53,17 @@ impl GuestOs {
         Ok(())
     }
 
+    /// Extra `--net` options for this guest. NetKVM (virtio-win 0.1.302)
+    /// stops with Code 43 ("miniport has detected an internal error") on
+    /// cloud-hypervisor's virtio-net unless TSO, UFO and checksum
+    /// offloads are off, as seen on a real host; Linux keeps them.
+    pub fn net_flags(self) -> &'static str {
+        match self {
+            GuestOs::Linux => "",
+            GuestOs::Windows => ",offload_tso=off,offload_ufo=off,offload_csum=off",
+        }
+    }
+
     /// cloud-hypervisor flags that load the guest's firmware and size its
     /// vCPUs. The one place these differ by guest OS; every start script
     /// builder uses it.
@@ -221,6 +232,10 @@ ethernets:
     }
 }
 
+/// The sshd firewall rule ships for the Private profile only, and a meda
+/// VM's NIC is on an unidentified (Public) network, so runcmd opens it for
+/// every profile (as observed on Windows Server 2025 under
+/// cloud-hypervisor).
 /// Windows cloud-config for Cloudbase-Init: `cirun` in Administrators with
 /// `public_key`, and auto-login with `autologon` as its password if given
 /// (see [`GuestOs::windows_autologon_user_data`]).
@@ -258,6 +273,7 @@ write_files:
     content: "{public_key}\n"
 {autologon_files}runcmd:
   - 'icacls.exe C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant *S-1-5-32-544:F /grant *S-1-5-18:F'
+  - 'netsh.exe advfirewall firewall set rule name="OpenSSH SSH Server (sshd)" new profile=any'
 {autologon_cmd}"#
     )
 }
@@ -340,6 +356,16 @@ mod tests {
             flags.ends_with("--cpus boot=4,max_phys_bits=39,kvm_hyperv=on"),
             "{flags}"
         );
+    }
+
+    #[test]
+    fn windows_nic_runs_without_offloads_and_linux_keeps_them() {
+        assert_eq!(GuestOs::Linux.net_flags(), "");
+        let w = GuestOs::Windows.net_flags();
+        for off in ["offload_tso=off", "offload_ufo=off", "offload_csum=off"] {
+            assert!(w.contains(off), "{off} missing in {w}");
+        }
+        assert!(w.starts_with(','), "{w} must append to --net tap=..,mac=..");
     }
 
     #[tokio::test]
@@ -477,6 +503,18 @@ mod tests {
         let ud = GuestOs::windows_autologon_user_data(KEY, PW);
         let runcmd = &ud[ud.find("runcmd:").unwrap()..];
         assert!(!runcmd.contains(PW), "{runcmd}");
+    }
+
+    #[test]
+    fn windows_user_data_opens_sshd_on_every_network_profile() {
+        let line = "  - 'netsh.exe advfirewall firewall set rule name=\"OpenSSH SSH Server (sshd)\" new profile=any'\n";
+        for ud in [
+            GuestOs::Windows.default_user_data(KEY),
+            GuestOs::windows_autologon_user_data(KEY, PW),
+        ] {
+            let runcmd = &ud[ud.find("runcmd:").unwrap()..];
+            assert!(runcmd.contains(line), "{ud}");
+        }
     }
 
     #[test]
