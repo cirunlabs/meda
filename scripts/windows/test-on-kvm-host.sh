@@ -103,6 +103,10 @@ VIRTIO_SHA256='303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d'
 # GitHub release asset; its sha256 matches GitHub's published asset digest.
 CBI_URL='https://github.com/cloudbase/cloudbase-init/releases/download/1.1.9/CloudbaseInitSetup_1_1_9_x64.msi'
 CBI_SHA256='ffbf80515a7311ed00800276a6af7aab23b41d7acf13e79ce3d2d56844f638f7'
+# Git for Windows; the sha256 matches both GitHub's asset digest and the
+# checksum table in the release notes.
+GIT_URL='https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/Git-2.56.1-64-bit.exe'
+GIT_SHA256='c330c72e10b408cc39994bfefdb63542b0d93d21699325c3e0bd874af8a5a559'
 # meda downloads oras at bootstrap without a pin; the namespace has no
 # internet, so it is fetched here against oras' published checksums file.
 ORAS_URL='https://github.com/oras-project/oras/releases/download/v1.2.3/oras_1.2.3_linux_amd64.tar.gz'
@@ -272,6 +276,7 @@ outer_main() {
     # Only what the remaining build stages need (hashing a 6 GB ISO costs
     # seconds on every run).
     if has_phase build; then
+        [[ "$RESUME" != 1 ]] || validate_checkpoints
         local fresh=true
         [[ "$RESUME" != 1 ]] || fresh=false
         if $fresh || ! checkpoint_reached installed; then
@@ -282,6 +287,7 @@ outer_main() {
         fi
         if $fresh || ! checkpoint_reached sealed; then
             fetch "$CBI_URL" "$CBI_SHA256" "$DL/CloudbaseInitSetup_x64.msi"
+            fetch "$GIT_URL" "$GIT_SHA256" "$DL/Git-64-bit.exe"
         fi
     fi
     seed_meda_assets
@@ -385,9 +391,10 @@ install_failed() { # reason
 # Returns 1 as soon as the VM is dead, silent or stuck, after printing why.
 BOOT_TIMES=""
 BOOT_FAIL=""
-watch_boot() { # name host budget [restored]
-    local name=$1 host=$2 budget=$3 restored=${4:-} t0=$SECONDS
-    local log_f="$MEDA_VM_DIR/$name/ch.log" pid size=0 new_size last_change=$SECONDS
+watch_boot() { # name host budget [restored] [log offset: ignore ch.log before this byte]
+    local name=$1 host=$2 budget=$3 restored=${4:-} off=${5:-0} t0=$SECONDS
+    local log_f="$MEDA_VM_DIR/$name/ch.log" pid size=$off new_size last_change=$SECONDS
+    newlog() { tail -c +$((off + 1)) "$log_f" 2>/dev/null; }
     local first="" cbi="" boot2="" ready="" now
     BOOT_TIMES="" BOOT_FAIL=""
     pid=$(cat "$MEDA_VM_DIR/$name/pid" 2>/dev/null || true)
@@ -401,11 +408,11 @@ watch_boot() { # name host budget [restored]
         new_size=$(stat -c %s "$log_f" 2>/dev/null || echo 0)
         if ((new_size != size)); then size=$new_size; last_change=$SECONDS; fi
         if [[ -z "$restored" ]]; then
-            [[ -n "$first" || $size -eq 0 ]] || first=$now
-            [[ -n "$cbi" ]] || ! grep -qai 'cloudbaseinit' "$log_f" 2>/dev/null || cbi=$now
-            [[ -n "$boot2" ]] || ! grep -qa 'meda-boot: start' "$log_f" 2>/dev/null || boot2=$now
-            [[ -n "$ready" ]] || ! grep -qa 'meda-boot: ready' "$log_f" 2>/dev/null || ready=$now
-            if grep -qa 'meda-boot: FAILED' "$log_f" 2>/dev/null; then BOOT_FAIL="guest reported $(grep -a 'meda-boot: FAILED' "$log_f" | tail -1 | tr -d '\r')"; break; fi
+            [[ -n "$first" || $size -le $off ]] || first=$now
+            [[ -n "$cbi" ]] || ! newlog | grep -qai 'cloudbaseinit' || cbi=$now
+            [[ -n "$boot2" ]] || ! newlog | grep -qa 'meda-boot: start' || boot2=$now
+            [[ -n "$ready" ]] || ! newlog | grep -qa 'meda-boot: ready' || ready=$now
+            if newlog | grep -qa 'meda-boot: FAILED'; then BOOT_FAIL="guest reported $(newlog | grep -a 'meda-boot: FAILED' | tail -1 | tr -d '\r')"; break; fi
             if [[ -z "$first" ]] && ((now > BOOT_FIRST_OUTPUT)); then BOOT_FAIL="no serial output within ${BOOT_FIRST_OUTPUT}s"; break; fi
             if [[ -n "$first" ]] && ((SECONDS - last_change > BOOT_STALL)); then BOOT_FAIL="serial quiet for ${BOOT_STALL}s"; break; fi
             if [[ -n "$ready" ]] && ((now - ready > 30)); then BOOT_FAIL="guest reports ready but SSH fails 30s later"; break; fi
@@ -432,6 +439,55 @@ watch_boot() { # name host budget [restored]
 CHECKPOINT_FILE="$BUILD/checkpoint"
 STAGES=(installed configured sealed done)
 
+# What a checkpoint was built from. A checkpoint whose inputs changed since
+# (a fixed script, a new pin) is not reused: RESUME rewinds to the last
+# checkpoint whose inputs still match.
+stage_inputs() { # installed|configured|sealed
+    local ps="$HERE/meda-setup.ps1"
+    # Script sections, split at the stage markers (the stage blocks hold
+    # here-strings with column-0 braces, so brace matching would not do).
+    local p="if (\$stage -eq 'prepare')" c="if (\$stage -eq 'configure')" z="if (\$stage -ne 'seal')"
+    section() { awk -v a="$1" -v b="$2" 'index($0, a) == 1 {on = 1} b != "" && index($0, b) == 1 {on = 0} on' "$ps"; }
+    {
+        cat "$HERE/autounattend.xml"
+        echo "$WIN_ISO_SHA256 $VIRTIO_SHA256 $WIN_DRV"
+        awk -v a="$p" 'index($0, a) == 1 {exit} {print}' "$ps" # helpers every stage uses
+        section "$p" "$c"
+        if [[ $1 != installed ]]; then
+            section "$c" "$z"
+            cat "$HERE/cloudbase-init.conf"
+            echo "$CBI_SHA256 $GIT_SHA256"
+        fi
+        if [[ $1 == sealed ]]; then
+            section "$z" ""
+        fi
+    } | sha256sum | cut -c1-64
+}
+
+record_checkpoint() { # installed|configured|sealed|done
+    echo "$1" >"$CHECKPOINT_FILE"
+    [[ $1 == done ]] || stage_inputs "$1" >"$BUILD/inputs-$1"
+}
+
+# Rewind the checkpoint to the newest stage whose inputs are unchanged.
+validate_checkpoints() {
+    local st have
+    have=$(cat "$CHECKPOINT_FILE" 2>/dev/null || echo none)
+    [[ $have != none ]] || return 0
+    for st in installed configured sealed; do
+        checkpoint_reached "$st" || break
+        if [[ "$(cat "$BUILD/inputs-$st" 2>/dev/null)" != "$(stage_inputs "$st")" ]]; then
+            local prev=none
+            [[ $st == configured ]] && prev=installed
+            [[ $st == sealed ]] && prev=configured
+            log "inputs of checkpoint '$st' changed since it was made: redoing from '$prev'"
+            echo "$prev" >"$CHECKPOINT_FILE"
+            [[ $prev != none ]] || rm -f "$CHECKPOINT_FILE"
+            return 0
+        fi
+    done
+}
+
 checkpoint_reached() { # name
     local have want i
     have=$(cat "$CHECKPOINT_FILE" 2>/dev/null || echo none)
@@ -447,7 +503,7 @@ checkpoint_reached() { # name
 make_config_iso() { # stage
     local stage=$1 cfg="$BUILD/config"
     rm -rf "$cfg"; mkdir -p "$cfg"
-    cp "$HERE/meda-setup.ps1" "$HERE/cloudbase-init.conf" "$DL/CloudbaseInitSetup_x64.msi" "$cfg/"
+    cp "$HERE/meda-setup.ps1" "$HERE/cloudbase-init.conf" "$DL/CloudbaseInitSetup_x64.msi" "$DL/Git-64-bit.exe" "$cfg/"
     echo "$WIN_DRV" >"$cfg/win-drv.txt"
     echo "$stage" >"$cfg/stage.txt"
     if [[ $stage == prepare ]]; then
@@ -548,7 +604,8 @@ build_image() {
     for f in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do [[ -f $f ]] && { OVMF_CODE=$f; break; }; done
     for f in /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do [[ -f $f ]] && { OVMF_VARS=$f; break; }; done
     if [[ "${RESUME:-0}" == 1 ]]; then
-        log "RESUME=1: last checkpoint is '$(cat "$CHECKPOINT_FILE" 2>/dev/null || echo none)'"
+        validate_checkpoints
+        log "RESUME=1: resuming after checkpoint '$(cat "$CHECKPOINT_FILE" 2>/dev/null || echo none)'"
     else
         log "fresh build (set RESUME=1 to continue from the last checkpoint)"
         rm -rf --one-file-system -- "$BUILD"
@@ -565,7 +622,7 @@ build_image() {
             -drive file="$DL/windows-server-2025-eval.iso",media=cdrom,readonly=on \
             -drive file="$DL/virtio-win.iso",media=cdrom,readonly=on
         mv "$BUILD/vars-work.fd" "$BUILD/vars-installed.fd"
-        echo installed >"$CHECKPOINT_FILE"
+        record_checkpoint installed
     fi
     if ! checkpoint_reached configured; then
         rm -f "$BUILD/stage-configured.qcow2"
@@ -575,7 +632,7 @@ build_image() {
             'checkpoint: configured' 300 "$SETUP_BUDGET" \
             -drive file="$DL/virtio-win.iso",media=cdrom,readonly=on
         mv "$BUILD/vars-work.fd" "$BUILD/vars-configured.fd"
-        echo configured >"$CHECKPOINT_FILE"
+        record_checkpoint configured
     fi
     if ! checkpoint_reached sealed; then
         rm -f "$BUILD/stage-sealed.qcow2"
@@ -584,13 +641,13 @@ build_image() {
         run_build_stage seal "$BUILD/stage-sealed.qcow2" qcow2 "$BUILD/vars-work.fd" \
             'sysprep: resealed' 300 1200
         rm -f "$BUILD/vars-work.fd"
-        echo sealed >"$CHECKPOINT_FILE"
+        record_checkpoint sealed
     fi
     log "flattening the sealed image into $DISK"
     local t0=$SECONDS
     rm -f "$DISK"
     qemu-img convert -O raw "$BUILD/stage-sealed.qcow2" "$DISK"
-    echo done >"$CHECKPOINT_FILE"
+    record_checkpoint done
     result "- Flattened to raw in $((SECONDS - t0))s"
 }
 
@@ -663,6 +720,9 @@ inspect_guest() { # name host label
         "autologon_password_set=" + [bool](Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon").DefaultPassword
         "sessions=" + ((quser 2>&1 | Out-String).Trim() -replace "\s+", " ")
         "utc_epoch=" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+        "powershell=" + $PSVersionTable.PSVersion
+        "tar=" + ((tar.exe --version 2>&1 | Select-Object -First 1) -join "")
+        "git=" + ((git --version 2>&1) -join "")
     ' 2>&1) || out="ssh command failed: $out"
     printf '%s\n' "$out" | sed "s/^/[$label guest] /"
     # Guest clock against the host's: a restored clone wakes up with the
@@ -694,6 +754,54 @@ inspect_guest() { # name host label
     fi
 }
 
+# Run a PowerShell script read from stdin, for scripts holding a secret:
+# nothing of it appears on a command line on the host or in the guest.
+ps_stdin() { # host  (script on stdin)
+    ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+        -o ConnectTimeout=5 -o LogLevel=ERROR "cirun@$1" powershell -NoProfile -NonInteractive -Command -
+}
+
+# The provisioning flow for interactive runners: set a password and the
+# Winlogon auto-logon values at run time, reboot, and expect cirun logged
+# in on the console.
+console_check() { # name host
+    local name=$1 host=$2 t0 pw sessions
+    log "console check: auto-logon set at run time, then reboot"
+    pw="$(openssl rand -hex 12)Aa1"
+    local off; off=$(stat -c %s "$MEDA_VM_DIR/$name/ch.log" 2>/dev/null || echo 0)
+    # ssh exits non-zero when the reboot drops the session; that is fine.
+    ps_stdin "$host" >/dev/null 2>&1 <<EOF || true
+\$ErrorActionPreference = 'Stop'
+Set-LocalUser -Name cirun -Password (ConvertTo-SecureString '$pw' -AsPlainText -Force)
+\$w = 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon'
+Set-ItemProperty \$w AutoAdminLogon '1'
+Set-ItemProperty \$w DefaultUserName 'cirun'
+Set-ItemProperty \$w DefaultDomainName '.'
+Set-ItemProperty \$w DefaultPassword '$pw'
+Restart-Computer -Force
+EOF
+    pw=""
+    t0=$SECONDS
+    # Wait for the reboot to take SSH down, then for the guest to come back.
+    while ((SECONDS - t0 < 60)) && ssh_cmd "$host" powershell -NoProfile -Command "exit 0" 2>/dev/null; do sleep 2; done
+    if ! watch_boot "$name" "$host" 300 "" "$off"; then
+        result "  - console check: FAIL, guest did not come back after the reboot: $BOOT_FAIL"
+        return
+    fi
+    local back=$((SECONDS - t0))
+    # The session can appear a few seconds after sshd.
+    for _ in $(seq 15); do
+        sessions=$(ssh_cmd "$host" quser 2>&1 | tr -d '\r' | tr -s ' ' || true)
+        grep -qi 'cirun.*console.*active' <<<"$sessions" && break
+        sleep 2
+    done
+    if grep -qi 'cirun.*console.*active' <<<"$sessions"; then
+        result "  - console check: OK, reboot to SSH ${back}s, cirun logged in on the console"
+    else
+        result "  - console check: FAIL, no active console session for cirun after reboot (quser: $(echo $sessions))"
+    fi
+}
+
 cold_boot() { # label disk-format [extra meda run args]
     local label=$1 fmt=$2 name="w-$1"
     shift 2
@@ -713,6 +821,7 @@ cold_boot() { # label disk-format [extra meda run args]
         result "  - $label boot timeline: $BOOT_TIMES"
         { grep -o -- '--disk path=[^ ]*' "$MEDA_VM_DIR/$name/start.sh" || true; } | sed "s/^/  - $label root disk flag: /" >>"$RESULTS"
         inspect_guest "$name" "$host" "$label"
+        [[ $label != qcow2 ]] || console_check "$name" "$host"
     else
         stop_tail
         result "- Cold boot $label: FAIL after $((SECONDS - t0))s: $BOOT_FAIL; last serial lines:"

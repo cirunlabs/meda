@@ -336,6 +336,51 @@ foreach ($pref in @(
     try { Set-MpPreference @pref -ErrorAction Stop } catch { Log "WARN: Set-MpPreference $($pref.Keys): $_" }
 }
 Log 'Defender scanning off'
+
+# Git for Windows, installed the way GitHub's runner images do
+# (actions/runner-images images/windows/scripts/build/Install-Git.ps1):
+# on PATH for cmd and PowerShell, symlinks on, Git LFS, no prompts.
+$gitExe = Join-Path $cfg 'Git-64-bit.exe'
+Log "installing $gitExe"
+$p = Start-Process $gitExe -PassThru -ArgumentList @(
+    '/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-', '/SUPPRESSMSGBOXES',
+    '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS', '/o:PathOption=CmdTools',
+    '/o:BashTerminalOption=ConHost', '/o:EnableSymlinks=Enabled', '/COMPONENTS=gitlfs',
+    '/LOG=C:\git-install.log')
+Wait-Step 'Git install' 600 $p
+$git = 'C:\Program Files\Git\cmd\git.exe'
+if (-not (Test-Path $git)) { throw "Git installed but $git is missing" }
+Run $git @('config', '--system', '--add', 'safe.directory', '*')
+Run $git @('config', '--system', 'core.longpaths', 'true')
+[Environment]::SetEnvironmentVariable('GCM_INTERACTIVE', 'Never', 'Machine')
+$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+if ($machinePath -notlike '*C:\Program Files\Git\bin*') {
+    [Environment]::SetEnvironmentVariable('Path', "$machinePath;C:\Program Files\Git\bin", 'Machine')
+}
+Log "git: $(& $git --version)"
+
+# CI jobs also expect the in-box tar.exe and Windows PowerShell 5.1.
+$tar = "$env:SystemRoot\System32\tar.exe"
+if (-not (Test-Path $tar)) { throw "$tar is missing" }
+Log "tar: $((& $tar --version | Select-Object -First 1))"
+$psv = $PSVersionTable.PSVersion
+if ($psv.Major -ne 5 -or $psv.Minor -ne 1) { throw "Windows PowerShell is $psv, expected 5.1" }
+Log "Windows PowerShell $psv"
+
+# Console auto-logon on Server Core, for runners that need an interactive
+# session. Provisioning sets AutoAdminLogon, DefaultUserName and
+# DefaultPassword and reboots; nothing else may stand in the way:
+# - local passwords never expire (a changed or expired password makes
+#   Winlogon drop AutoAdminLogon);
+# - no logon banner, no Ctrl+Alt+Del screen, no idle lock;
+# - sconfig does not take over the console session at logon.
+Run net.exe @('accounts', '/maxpwage:unlimited')
+Set-Reg "$cv\Policies\System" legalnoticecaption '' String
+Set-Reg "$cv\Policies\System" legalnoticetext '' String
+Set-Reg "$cv\Policies\System" DisableCAD 1
+Set-Reg "$cv\Policies\System" InactivityTimeoutSecs 0
+try { Set-SConfig -AutoLaunch $false -ErrorAction Stop } catch { Log "WARN: Set-SConfig: $_" }
+Log 'console auto-logon prerequisites set'
 Checkpoint 'configured'
 }
 

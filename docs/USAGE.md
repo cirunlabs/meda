@@ -298,7 +298,16 @@ unattended; its helper files in `scripts/windows/` are a working example.
    `UserDataPlugin`. Leave out `CreateUserPlugin` and
    `SetUserSSHPublicKeysPlugin`, since meda's user-data creates `cirun`.
    Example: `scripts/windows/cloudbase-init.conf`.
-6. **Sysprep**: `sysprep /generalize /oobe /shutdown
+6. **CI tools**: Git for Windows (pinned, sha256-checked; installed with
+   the same options as GitHub's runner images, on PATH, `safe.directory
+   *`, long paths). The build fails if the in-box `tar.exe` or Windows
+   PowerShell 5.1 is missing.
+7. **Console auto-logon prerequisites** (Server Core): local passwords
+   never expire, no logon banner, no Ctrl+Alt+Del or idle lock, sconfig
+   not launched at logon. A provisioner that sets `AutoAdminLogon`,
+   `DefaultUserName` and `DefaultPassword` and reboots gets an active
+   console session.
+8. **Sysprep**: `sysprep /generalize /oobe /shutdown
    /unattend:"C:\Program Files\Cloudbase Solutions\Cloudbase-Init\conf\Unattend.xml"`.
 
 Then import the raw disk:
