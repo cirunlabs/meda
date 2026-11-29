@@ -177,9 +177,10 @@ ssh_pwauth: true
     /// Windows user-data for an interactive runner: the default
     /// Windows user-data plus auto-login as `cirun` with `password`.
     ///
-    /// Cloudbase-Init also runs user-data in sysprep's specialize pass,
-    /// before the first logon screen, so auto-login takes effect on the
-    /// VM's first boot. Winlogon's `DefaultPassword` holds the password in
+    /// Cloudbase-Init's service applies user-data at first boot, after the
+    /// logon screen is up, so the script schedules one reboot (30 s later,
+    /// once Cloudbase-Init has recorded user-data as done) for Winlogon to
+    /// log `cirun` in. Winlogon's `DefaultPassword` holds the password in
     /// plain text by design (Microsoft's documented auto-logon method). The
     /// password reaches it through files that the script deletes, never
     /// through a command line, so it is not in Cloudbase-Init's command
@@ -256,6 +257,7 @@ fn windows_user_data(public_key: &str, autologon: Option<&str>) -> String {
       Set-ItemProperty $winlogon DefaultDomainName '.'
       Set-ItemProperty $winlogon DefaultPassword $pw
       Remove-Item -Force C:\Windows\Temp\meda-autologon.txt, C:\Windows\Temp\meda-autologon.ps1
+      shutdown.exe /r /t 30 /c 'meda: apply auto-logon'
 "#
             ),
             "  - 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\Windows\\Temp\\meda-autologon.ps1'\n",
@@ -496,6 +498,21 @@ mod tests {
             "{a}"
         );
         assert_ne!(a, b, "two VMs must not share a password");
+    }
+
+    #[test]
+    fn autologon_reboots_once_after_cloudbase_init_records_it() {
+        let ud = GuestOs::windows_autologon_user_data(KEY, PW);
+        // Winlogon reads the values only at the next logon screen; the
+        // delay lets Cloudbase-Init mark user-data done first, so the
+        // reboot happens once.
+        assert!(
+            ud.contains("      shutdown.exe /r /t 30 /c 'meda: apply auto-logon'\n"),
+            "{ud}"
+        );
+        assert!(!GuestOs::Windows
+            .default_user_data(KEY)
+            .contains("shutdown.exe"));
     }
 
     #[test]

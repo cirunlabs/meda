@@ -333,7 +333,7 @@ Windows runners come in two modes:
   and logs in only over SSH with meda's key. Run the runner as a service.
 - **Interactive mode** (`--windows-autologon`): meda makes a fresh
   32-character password for this VM and Cloudbase-Init sets up Winlogon
-  auto-login, so `cirun` has a desktop session from first boot. The
+  auto-login and reboots the VM once, so `cirun` has a desktop session. The
   password is never in the image, logs or command lines, and the host
   files holding it (`user-data`, `ci.iso`) are mode 0600. Inside the
   guest it sits in plain text in Winlogon's `DefaultPassword`, as
