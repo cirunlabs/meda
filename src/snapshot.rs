@@ -322,6 +322,7 @@ pub async fn clone_template(
         "user-data",
         "start.sh",
         "devices",
+        crate::guest::OS_KEY,
         crate::image_store::VM_IMAGE_DIGEST_FILE,
     ] {
         let s = src.join(f);

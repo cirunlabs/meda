@@ -1429,6 +1429,65 @@ fn calculate_directory_size(dir: &Path) -> Result<u64> {
     Ok(size)
 }
 
+/// Import a raw disk image file (for example a Windows disk built with
+/// QEMU) as a local image for guest `os`.
+pub async fn create_from_disk(
+    config: &Config,
+    disk: &Path,
+    os: crate::guest::GuestOs,
+    image_ref: &ImageRef,
+    json: bool,
+) -> Result<()> {
+    // A qcow2 file starts with these magic bytes. meda's image store keeps
+    // raw base disks (overlays name `raw` as their backing format), so a
+    // qcow2 here would boot as garbage.
+    let mut magic = [0u8; 4];
+    std::io::Read::read_exact(&mut fs::File::open(disk)?, &mut magic).ok();
+    if &magic == b"QFI\xfb" {
+        return Err(Error::Other(format!(
+            "{} is a qcow2 file; convert it first: qemu-img convert -O raw {} disk.raw",
+            disk.display(),
+            disk.display()
+        )));
+    }
+
+    let image_dir = crate::image_store::staging_dir(config)?;
+    crate::util::copy_sparse(disk, &image_dir.join("base.raw"))?;
+
+    let mut artifacts = HashMap::new();
+    artifacts.insert("base_image".to_string(), "base.raw".to_string());
+    let mut metadata = HashMap::new();
+    metadata.insert(crate::guest::OS_KEY.to_string(), os.as_str().to_string());
+    metadata.insert("arch".to_string(), "amd64".to_string());
+    metadata.insert("created_by".to_string(), "meda".to_string());
+
+    ImageManifest {
+        name: image_ref.name.clone(),
+        tag: image_ref.tag.clone(),
+        registry: image_ref.registry.clone(),
+        org: image_ref.org.clone(),
+        artifacts,
+        metadata,
+        created: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        digest: None,
+    }
+    .save(&image_dir)?;
+    crate::image_store::install_local(config, image_ref, &image_dir)?;
+
+    print_image_result(
+        json,
+        format!(
+            "Imported {} as {} image {}",
+            disk.display(),
+            os.as_str(),
+            image_ref.url()
+        ),
+    )
+}
+
 /// Create an image from an existing VM
 pub async fn create_from_vm(
     config: &Config,
@@ -1530,6 +1589,10 @@ pub async fn create_from_vm(
     metadata.insert("source_vm".to_string(), vm_name.to_string());
     metadata.insert("created_by".to_string(), "meda".to_string());
     metadata.insert("type".to_string(), "vm_snapshot".to_string());
+    metadata.insert(
+        crate::guest::OS_KEY.to_string(),
+        crate::guest::GuestOs::of_vm(&vm_dir).as_str().to_string(),
+    );
 
     let manifest = ImageManifest {
         name: image_name.to_string(),
@@ -1985,6 +2048,8 @@ async fn run_from_local(
     };
     crate::util::create_qcow2_overlay(&source_image, &vm_rootfs, overlay_size)?;
     crate::image_store::record_vm_image(&vm_dir, local)?;
+    let os = crate::guest::GuestOs::of_metadata(&manifest.metadata);
+    os.record(&vm_dir)?;
 
     // Copy user-data from image if it exists, but generate fresh meta-data and network-config
     for (artifact_type, artifact_file) in &manifest.artifacts {
@@ -2264,6 +2329,63 @@ mod tests {
         .save(&staged)
         .unwrap();
         crate::image_store::install(config, image_ref, digest, &staged).unwrap()
+    }
+
+    fn local_ref(name: &str) -> ImageRef {
+        ImageRef {
+            registry: "ghcr.io".to_string(),
+            org: "example".to_string(),
+            name: name.to_string(),
+            tag: "latest".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn imported_windows_disk_resolves_as_windows_image_with_that_disk() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let disk = tmp.path().join("win.raw");
+        fs::write(&disk, b"windows disk bytes").unwrap();
+        let image_ref = local_ref("win");
+
+        create_from_disk(
+            &config,
+            &disk,
+            crate::guest::GuestOs::Windows,
+            &image_ref,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let local = crate::image_store::resolve(&config, &image_ref).unwrap();
+        assert_eq!(
+            crate::guest::GuestOs::of_metadata(&local.manifest.metadata),
+            crate::guest::GuestOs::Windows
+        );
+        assert_eq!(
+            fs::read(local.base_image().unwrap()).unwrap(),
+            b"windows disk bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn importing_a_qcow2_disk_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let disk = tmp.path().join("win.qcow2");
+        fs::write(&disk, b"QFI\xfb\0\0\0\x03rest").unwrap();
+
+        let err = create_from_disk(
+            &config,
+            &disk,
+            crate::guest::GuestOs::Windows,
+            &local_ref("win"),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("qcow2"), "{err}");
     }
 
     /// Leave a template VM dir on disk as `meda run` does after building

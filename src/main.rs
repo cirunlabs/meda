@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod error;
 mod gpt;
+mod guest;
 mod host_capacity;
 mod image;
 mod image_store;
@@ -184,11 +185,21 @@ async fn run() -> Result<()> {
             registry,
             org,
             from_vm,
+            from_disk,
+            os,
         } => {
             let default_registry = registry.as_deref().unwrap_or("ghcr.io");
             let default_org = org.as_deref().unwrap_or("cirunlabs");
 
-            if let Some(vm_name) = from_vm {
+            if let Some(disk) = from_disk {
+                let image_ref = image::ImageRef {
+                    registry: default_registry.to_string(),
+                    org: default_org.to_string(),
+                    name: name.clone(),
+                    tag: tag.clone(),
+                };
+                image::create_from_disk(&config, &disk, os, &image_ref, cli.json).await?;
+            } else if let Some(vm_name) = from_vm {
                 image::create_from_vm(
                     &config,
                     &vm_name,
