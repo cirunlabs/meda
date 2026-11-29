@@ -9,6 +9,7 @@
 # into this checkout's meda, then boots it through meda and records:
 #   - cold boot to SSH-ready, qcow2 overlay root disk
 #   - cold boot to SSH-ready, raw root disk
+#   - interactive mode (--windows-autologon): cirun logged in on the console
 #   - whether snapshot + restore of a running Windows guest works, and the
 #     restore-to-SSH time
 #   - what Cloudbase-Init did with meda's cidata ISO (user, key, static IP,
@@ -468,6 +469,9 @@ inspect_guest() { # name host label
         "oobe_privacy_off=" + (Get-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE -ErrorAction SilentlyContinue).DisablePrivacyExperience
         "wer_ui_off=" + (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting" -ErrorAction SilentlyContinue).DontShowUI
         "power=" + (powercfg /getactivescheme)
+        "autologon=" + (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon").AutoAdminLogon
+        "autologon_password_set=" + [bool](Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon").DefaultPassword
+        "sessions=" + ((quser 2>&1 | Out-String).Trim() -replace "\s+", " ")
     ' 2>&1) || out="ssh command failed: $out"
     printf '%s\n' "$out" | sed "s/^/[$label guest] /"
     {
@@ -492,11 +496,12 @@ inspect_guest() { # name host label
     fi
 }
 
-cold_boot() { # label disk-format
+cold_boot() { # label disk-format [extra meda run args]
     local label=$1 fmt=$2 name="w-$1"
-    log "cold boot ($label, --disk-format $fmt)"
+    shift 2
+    log "cold boot ($label, --disk-format $fmt $*)"
     local t0=$SECONDS out host ssh_s
-    if ! out=$(meda_run "$name" --disk-format "$fmt"); then
+    if ! out=$(meda_run "$name" --disk-format "$fmt" "$@"); then
         result "- Cold boot $label: FAIL, meda run errored (see output above; serial: $MEDA_VM_DIR/$name/ch.log)"
         delete_vm "$name"
         return
@@ -565,6 +570,9 @@ inner_main() {
     printf '\n## Results\n' >>"$RESULTS"
     cold_boot qcow2 qcow2
     cold_boot raw raw
+    # Interactive-mode runner: expect autologon=1, a password set, and a
+    # console session for cirun in `sessions=`.
+    cold_boot autologon qcow2 --windows-autologon
     snapshot_restore
 }
 

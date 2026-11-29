@@ -7,6 +7,9 @@
 # "meda-setup: FAILED" and shuts down so the host stops waiting.
 
 $ErrorActionPreference = 'Stop'
+# Progress bars make Invoke-WebRequest and Add-WindowsCapability very
+# slow when nobody is watching.
+$ProgressPreference = 'SilentlyContinue'
 $port = [System.IO.Ports.SerialPort]::new('COM1', 115200)
 $port.Open()
 function Log([string]$msg) {
@@ -101,8 +104,14 @@ function Set-Reg([string]$path, [string]$name, $value, [string]$type = 'DWord') 
 $pol = 'HKLM:\SOFTWARE\Policies\Microsoft'
 $cv = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'
 
-# OOBE, privacy and first logon.
+# OOBE, privacy and first logon. The CurrentVersion\OOBE values skip the
+# machine and user OOBE pages and the privacy consent interstitial that
+# Windows otherwise shows before the first logon.
 Set-Reg "$pol\Windows\OOBE" DisablePrivacyExperience 1
+Set-Reg "$cv\OOBE" PrivacyConsentStatus 1
+Set-Reg "$cv\OOBE" SkipMachineOOBE 1
+Set-Reg "$cv\OOBE" SkipUserOOBE 1
+Set-Reg "$cv\OOBE" ProtectYourPC 3
 Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' EnableFirstLogonAnimation 0
 Set-Reg "$cv\Policies\System" EnableFirstLogonAnimation 0
 # "Allow your PC to be discoverable" network prompt: the key's existence
