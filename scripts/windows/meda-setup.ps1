@@ -211,5 +211,5 @@ Log 'Cloudbase-Init installed and configured'
 # machine down when it succeeds; if it returns instead, it failed.
 Log 'sysprep: generalize and shut down'
 $p = Start-Process C:\Windows\System32\Sysprep\sysprep.exe -Wait -PassThru -ArgumentList @(
-    '/generalize', '/oobe', '/shutdown', "/unattend:$confDir\Unattend.xml")
+    "/generalize", "/oobe", "/shutdown", "/quiet", "/unattend:`"$confDir\Unattend.xml`"")
 throw "sysprep returned (exit code $($p.ExitCode)); see C:\Windows\System32\Sysprep\Panther\setuperr.log"
