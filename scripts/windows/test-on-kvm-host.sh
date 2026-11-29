@@ -690,10 +690,24 @@ meda_run() { # name extra-args...
         claim_new_netns "$before"
     fi
     ((rc == 0)) || return "$rc"
-    tail -n 1 <<<"$out"
+    printf '%s\n' "$out"
 }
 
-json_field() { python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])[sys.argv[2]])' "$1" "$2"; }
+# meda prints pretty (multi-line) JSON from inner steps before the run
+# summary; take the last JSON object in the output.
+json_field() { python3 -I -c '
+import json, sys
+text, key = sys.argv[1], sys.argv[2]
+dec, obj, i = json.JSONDecoder(), None, 0
+while True:
+    j = text.find("{", i)
+    if j < 0: break
+    try:
+        obj, end = dec.raw_decode(text, j); i = end
+    except ValueError:
+        i = j + 1
+if obj is None: sys.exit("no JSON object in meda output")
+print(obj[key])' "$1" "$2"; }
 
 stream_serial() { # vm name
     local f="$MEDA_VM_DIR/$1/ch.log"
@@ -810,6 +824,25 @@ EOF
     fi
 }
 
+# --windows-autologon reboots the guest once, 30 s after Cloudbase-Init
+# applied it. Wait for that reboot and the guest's return.
+autologon_reboot() { # name host
+    local name=$1 host=$2 t0=$SECONDS off
+    off=$(stat -c %s "$MEDA_VM_DIR/$name/ch.log" 2>/dev/null || echo 0)
+    while ssh_cmd "$host" powershell -NoProfile -Command "exit 0" 2>/dev/null; do
+        if ((SECONDS - t0 > 120)); then
+            result "  - autologon: FAIL, the auto-logon reboot did not happen within 120s"
+            return 1
+        fi
+        sleep 2
+    done
+    if ! watch_boot "$name" "$host" 300 "" "$off"; then
+        result "  - autologon: FAIL, guest did not come back after the auto-logon reboot: $BOOT_FAIL"
+        return 1
+    fi
+    result "  - autologon: rebooted and back on SSH $((SECONDS - t0))s after the first SSH"
+}
+
 cold_boot() { # label disk-format [extra meda run args]
     local label=$1 fmt=$2 name="w-$1"
     shift 2
@@ -828,6 +861,10 @@ cold_boot() { # label disk-format [extra meda run args]
         result "- Cold boot $label: OK, SSH as cirun + PowerShell after $((SECONDS - t0))s (meda run returned in ${t_run}s)"
         result "  - $label boot timeline: $BOOT_TIMES"
         { grep -o -- '--disk path=[^ ]*' "$MEDA_VM_DIR/$name/start.sh" || true; } | sed "s/^/  - $label root disk flag: /" >>"$RESULTS"
+        if [[ $label == autologon ]] && ! autologon_reboot "$name" "$host"; then
+            delete_vm "$name"
+            return
+        fi
         inspect_guest "$name" "$host" "$label"
         [[ $label != qcow2 ]] || console_check "$name" "$host"
     else
@@ -872,7 +909,7 @@ snapshot_restore() {
         fi
         sleep 2
     done
-    if ! wait "$mpid" || ! out=$(tail -n 1 "$outf") || [[ -z "$out" ]]; then
+    if ! wait "$mpid" || ! out=$(cat "$outf") || [[ -z "$out" ]]; then
         result "- Snapshot/restore: FAIL, template build or first restore errored (see output above)"
         unset MEDA_EXPERIMENTAL_WINDOWS_SNAPSHOT; return
     fi

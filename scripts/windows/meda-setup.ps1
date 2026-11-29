@@ -141,6 +141,9 @@ if (-not (Get-NetFirewallRule -Name OpenSSH-Server-In-TCP -ErrorAction SilentlyC
 # meda VM's network is an unidentified (Public) one.
 Enable-NetFirewallRule -Name OpenSSH-Server-In-TCP
 Set-NetFirewallRule -Name OpenSSH-Server-In-TCP -Profile Any
+# The same by display name, as applied on a real host (Server 2025 ships
+# the rule for the Private profile only).
+netsh.exe advfirewall firewall set rule name="OpenSSH SSH Server (sshd)" new profile=any | Out-Null
 Log 'sshd enabled'
 
 # Nothing but sshd is reachable: RDP off, WinRM off, file sharing closed.
@@ -268,12 +271,24 @@ $p = Start-Process msiexec.exe -PassThru -ArgumentList @(
 Wait-Step 'Cloudbase-Init install' 300 $p
 $confDir = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\conf'
 $conf = Get-Content (Join-Path $cfg 'cloudbase-init.conf') -Raw
-Set-Content -Path (Join-Path $confDir 'cloudbase-init.conf') -Value $conf
-# The specialize-pass run must not reboot or stop the service itself.
-# It logs to COM1 so the host sees first-boot progress; the service run
-# leaves COM1 to the meda-boot status task.
-$unattend = $conf -replace 'allow_reboot=true', "allow_reboot=false`r`nstop_service_on_exit=false`r`nlogging_serial_port_settings=COM1,115200,N,8"
+# First boot has two Cloudbase-Init runs, the specialize pass and the
+# service, and on a real host they overlapped. They get disjoint work so
+# neither reboots under the other: specialize only sets the hostname
+# (Windows reboots after specialize anyway); the service applies network
+# config and user-data.
+$service = $conf -replace '(?m)^plugins=.*$', 'plugins=cloudbaseinit.plugins.common.networkconfig.NetworkConfigPlugin,cloudbaseinit.plugins.common.userdata.UserDataPlugin'
+Set-Content -Path (Join-Path $confDir 'cloudbase-init.conf') -Value $service
+# The specialize run must not reboot or stop the service itself. It logs
+# to COM1 so the host sees first-boot progress; the service run leaves
+# COM1 to the meda-boot status task.
+$unattend = ($conf -replace '(?m)^plugins=.*$', 'plugins=cloudbaseinit.plugins.common.sethostname.SetHostNamePlugin') `
+    -replace 'allow_reboot=true', "allow_reboot=false`r`nstop_service_on_exit=false`r`nlogging_serial_port_settings=COM1,115200,N,8"
 Set-Content -Path (Join-Path $confDir 'cloudbase-init-unattend.conf') -Value $unattend
+foreach ($f in 'cloudbase-init.conf', 'cloudbase-init-unattend.conf') {
+    $plugins = (Select-String -Path (Join-Path $confDir $f) -Pattern '^plugins=').Line
+    if (-not $plugins) { throw "$f has no plugins= line" }
+    Log "$f $plugins"
+}
 Log 'Cloudbase-Init installed and configured'
 
 # meda-boot: at every boot, report on COM1 what the VM is doing until it is
@@ -452,27 +467,44 @@ $adminPw = $null
 # "sysprep" lines plus QEMU exiting as success.
 Log 'sysprep: generalize'
 $panther = 'C:\Windows\System32\Sysprep\Panther'
-$p = Start-Process C:\Windows\System32\Sysprep\sysprep.exe -PassThru -ArgumentList @(
-    "/generalize", "/oobe", "/quit", "/quiet", "/unattend:`"$answer`"")
+# On failure, put sysprep's own error lines on the serial log.
+function Dump-SysprepLogs {
+    foreach ($f in "$panther\setuperr.log", "$panther\setupact.log") {
+        if (Test-Path $f) {
+            Log "---- $f (errors) ----"
+            Get-Content $f | Select-String -Pattern 'Error|Fail|SYSPRP' | Select-Object -Last 40 |
+                ForEach-Object { Log ("  " + $_.Line) }
+        } else { Log "---- $f missing ----" }
+    }
+}
+# One plain argument string, and an answer file path without spaces:
+# Windows PowerShell 5.1 mangles quotes inside an -ArgumentList array, and
+# sysprep rejects the result (seen on a real host).
+if ($answer -match ' ') { throw "sysprep answer file path has a space: $answer" }
+$p = Start-Process C:\Windows\System32\Sysprep\sysprep.exe -PassThru `
+    -ArgumentList "/generalize /oobe /quit /quiet /unattend:$answer"
 # Progress: the last line of setupact.log. Any line in setuperr.log is a
 # failure; sysprep would otherwise sit there until the budget runs out.
 # Wait-Step throws on a non-zero exit code.
-Wait-Step 'sysprep' 900 $p {
-    $err = Get-Content "$panther\setuperr.log" -ErrorAction SilentlyContinue | Select-Object -First 3
-    if ($err) { throw "sysprep errors: $($err -join ' / ')" }
-    (Get-Content "$panther\setupact.log" -Tail 1 -ErrorAction SilentlyContinue) -replace '\s+', ' '
-}
+try {
+    Wait-Step 'sysprep' 900 $p {
+        $err = Get-Content "$panther\setuperr.log" -ErrorAction SilentlyContinue | Select-Object -First 3
+        if ($err) { throw "sysprep errors: $($err -join ' / ')" }
+        (Get-Content "$panther\setupact.log" -Tail 1 -ErrorAction SilentlyContinue) -replace '\s+', ' '
+    }
+} catch { Dump-SysprepLogs; throw }
+# sysprep /quit returns when done; the image state says whether it resealed.
 $stateKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Setup\State'
-$state = ''
-for ($i = 0; $i -lt 30; $i++) {
-    $state = (Get-ItemProperty $stateKey -ErrorAction SilentlyContinue).ImageState
-    if ($state -eq 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE') { break }
-    Log "sysprep: waiting for reseal, ImageState=$state"
-    Start-Sleep 10
-}
-if ($state -ne 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE') {
-    throw "sysprep exited 0 but ImageState is '$state' after 5 minutes; see $panther\setupact.log"
+$deadline = (Get-Date).AddMinutes(2)
+while (($state = (Get-ItemProperty $stateKey -ErrorAction SilentlyContinue).ImageState) -ne 'IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE') {
+    if ((Get-Date) -gt $deadline) {
+        Dump-SysprepLogs
+        throw "sysprep did not reseal: ImageState=$state; see $panther\setuperr.log"
+    }
+    Start-Sleep -Seconds 1
 }
 Log 'sysprep: resealed, shutting down'
 $port.Close()
 Stop-Computer -Force
+# Do not return: the script ending would let the stage runner exit.
+Start-Sleep -Seconds 600
