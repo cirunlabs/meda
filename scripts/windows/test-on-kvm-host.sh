@@ -385,6 +385,10 @@ build_image() {
     grep -q 'meda-setup: sysprep' "$serial" || die "QEMU exited before meda-setup.ps1 reached sysprep"
     touch "$DISK.done"
     result "- Image build: OK in $((SECONDS - t0))s (QEMU install + setup + sysprep)"
+    if grep -q 'meda-setup: WARN' "$serial"; then
+        result "  - image setup warnings (settings that did not apply):"
+        grep 'meda-setup: WARN' "$serial" | tr -d '\r' | sed 's/^/    > /' >>"$RESULTS"
+    fi
 }
 
 # Run a PowerShell script in the guest. OpenSSH for Windows hands remote
@@ -459,6 +463,11 @@ inspect_guest() { # name host label
         "freemem_mb=" + [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1024)
         "usedmem_mb=" + [int](((Get-CimInstance Win32_OperatingSystem).TotalVisibleMemorySize - (Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory) / 1024)
         "listening=" + ((Get-NetTCPConnection -State Listen | Where-Object LocalAddress -ne "127.0.0.1" | Select-Object -ExpandProperty LocalPort -Unique | Sort-Object) -join ",")
+        "wuauserv=" + (Get-Service wuauserv).StartType
+        "uac_admin_prompt=" + (Get-ItemProperty HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System).ConsentPromptBehaviorAdmin
+        "oobe_privacy_off=" + (Get-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE -ErrorAction SilentlyContinue).DisablePrivacyExperience
+        "wer_ui_off=" + (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting" -ErrorAction SilentlyContinue).DontShowUI
+        "power=" + (powercfg /getactivescheme)
     ' 2>&1) || out="ssh command failed: $out"
     printf '%s\n' "$out" | sed "s/^/[$label guest] /"
     {

@@ -83,6 +83,105 @@ Run bcdedit.exe @('/ems', 'on')
 Run bcdedit.exe @('/bootems', 'on')
 Log 'EMS/SAC enabled on COM1'
 
+# Headless CI runner settings: no first-run, OOBE or interactive prompts,
+# no updates or restarts mid-job, no sleep. Most come from GitHub's
+# actions/runner-images Windows build (images/windows/scripts/build/
+# Configure-BaseImage.ps1, Configure-System.ps1, Configure-Diagnostics.ps1
+# at commit 1ede08b87c78b9a8871f4761a20f9b5fd94796c4). Each one is
+# best-effort: some keys (e.g. WaaSMedicSvc) are protected on newer
+# Windows, and one refusal must not abort the image build.
+function Set-Reg([string]$path, [string]$name, $value, [string]$type = 'DWord') {
+    try {
+        if (-not (Test-Path $path)) { New-Item -Path $path -Force -ErrorAction Stop | Out-Null }
+        New-ItemProperty -Path $path -Name $name -Value $value -PropertyType $type -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Log "WARN: could not set $path\$name : $_"
+    }
+}
+$pol = 'HKLM:\SOFTWARE\Policies\Microsoft'
+$cv = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'
+
+# OOBE, privacy and first logon.
+Set-Reg "$pol\Windows\OOBE" DisablePrivacyExperience 1
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' EnableFirstLogonAnimation 0
+Set-Reg "$cv\Policies\System" EnableFirstLogonAnimation 0
+# "Allow your PC to be discoverable" network prompt: the key's existence
+# is the setting.
+try { New-Item -Path 'HKLM:\System\CurrentControlSet\Control\Network\NewNetworkWindowOff' -Force -ErrorAction Stop | Out-Null }
+catch { Log "WARN: NewNetworkWindowOff: $_" }
+
+# Server Manager and Windows Admin Center prompt at logon.
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\ServerManager' DoNotOpenServerManagerAtLogon 1
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\ServerManager' DoNotPopWACConsoleAtSMLaunch 1
+Set-Reg "$pol\Windows\Server\ServerManager" DoNotOpenAtLogon 1
+Get-ScheduledTask -TaskName ServerManager -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+
+# Windows Update: off, never restarts, never pulls drivers.
+Set-Reg "$pol\Windows\WindowsUpdate\AU" NoAutoUpdate 1
+Set-Reg "$pol\Windows\WindowsUpdate\AU" AUOptions 1
+Set-Reg "$pol\Windows\WindowsUpdate\AU" NoAutoRebootWithLoggedOnUsers 1
+Set-Reg "$pol\Windows\WindowsUpdate" DoNotConnectToWindowsUpdateInternetLocations 1
+Set-Reg "$pol\Windows\WindowsUpdate" DisableWindowsUpdateAccess 1
+Set-Reg "$pol\Windows\WindowsUpdate" ExcludeWUDriversInQualityUpdate 1
+Set-Reg "$cv\DriverSearching" SearchOrderConfig 0
+Set-Reg "$cv\Device Metadata" PreventDeviceMetadataFromNetwork 1
+Set-Reg "$pol\MRT" DontOfferThroughWUAU 1
+Set-Reg 'HKLM:\System\CurrentControlSet\Services\WaaSMedicSvc' Start 4
+foreach ($svc in 'wuauserv', 'UsoSvc', 'DiagTrack', 'dmwappushservice', 'SysMain') {
+    try {
+        Stop-Service $svc -Force -ErrorAction Stop
+        Set-Service $svc -StartupType Disabled -ErrorAction Stop
+    } catch { Log "WARN: could not disable service $svc : $_" }
+}
+foreach ($tp in '\Microsoft\Windows\UpdateOrchestrator\', '\Microsoft\Windows\WindowsUpdate\',
+                 '\Microsoft\Windows\Server Manager\', '\Microsoft\Windows\Windows Error Reporting\',
+                 '\Microsoft\Windows\Customer Experience Improvement Program\', '\Microsoft\Windows\Defrag\',
+                 '\Microsoft\Windows\Maintenance\', '\Microsoft\Windows\Diagnosis\') {
+    Get-ScheduledTask -TaskPath $tp -ErrorAction SilentlyContinue | Disable-ScheduledTask -ErrorAction SilentlyContinue | Out-Null
+}
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance' MaintenanceDisabled 1
+
+# Telemetry and customer experience programs.
+Set-Reg "$pol\Windows\DataCollection" AllowTelemetry 0
+Set-Reg "$cv\Policies\DataCollection" AllowTelemetry 0
+Set-Reg "$pol\SQMClient\Windows" CEIPEnable 0
+Set-Reg "$pol\Windows\AppCompat" AITEnable 0
+Set-Reg "$pol\Windows\AppCompat" DisableInventory 1
+
+# Crash dialogs: Windows Error Reporting UI and just-in-time debuggers
+# would block a job waiting for a click nobody can make.
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting' DontShowUI 1
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting' ForceQueue 1
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\Consent' DefaultConsent 1
+Set-Reg "$pol\Windows\Windows Error Reporting" DontShowUI 1
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\AeDebug' Debugger '-' String
+Set-Reg 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows NT\CurrentVersion\AeDebug' Debugger '-' String
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\.NETFramework' DbgManagedDebugger '-' String
+Set-Reg 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\.NETFramework' DbgManagedDebugger '-' String
+
+# Browsers' first-run screens and IE Enhanced Security Configuration.
+Set-Reg "$pol\Edge" HideFirstRunExperience 1
+Set-Reg "$pol\Internet Explorer\Main" DisableFirstRunCustomize 1
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A7-37EF-4b3f-8CFC-4F3A74704073}' IsInstalled 0
+Set-Reg 'HKLM:\SOFTWARE\Microsoft\Active Setup\Installed Components\{A509B1A8-37EF-4b3f-8CFC-4F3A74704073}' IsInstalled 0
+
+# UAC: administrators are not prompted, as on GitHub's runner images
+# (ConsentPromptBehaviorAdmin=0; UAC itself stays enabled).
+Set-Reg "$cv\Policies\System" ConsentPromptBehaviorAdmin 0
+
+# Long paths and unrestricted local scripts, as on GitHub's runners.
+Set-Reg 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' LongPathsEnabled 1
+try { Set-ExecutionPolicy Unrestricted -Scope LocalMachine -Force -ErrorAction Stop } catch { Log "WARN: execution policy: $_" }
+
+# Power: high performance, never sleep, hibernate or blank the screen.
+foreach ($a in @(@('/setactive', '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'), @('/hibernate', 'off'),
+                 @('/change', 'standby-timeout-ac', '0'), @('/change', 'monitor-timeout-ac', '0'),
+                 @('/change', 'hibernate-timeout-ac', '0'), @('/change', 'disk-timeout-ac', '0'))) {
+    & powercfg.exe @a | Out-Null
+    if ($LASTEXITCODE -ne 0) { Log "WARN: powercfg $a exited $LASTEXITCODE" }
+}
+Log 'headless runner settings applied'
+
 # Cloudbase-Init, then meda's config for both of its runs (sysprep
 # specialize pass and the service at boot).
 $msi = Join-Path $cfg 'CloudbaseInitSetup_x64.msi'
