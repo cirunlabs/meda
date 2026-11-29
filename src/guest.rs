@@ -57,14 +57,21 @@ impl GuestOs {
     /// vCPUs. The one place these differ by guest OS; every start script
     /// builder uses it.
     pub fn boot_flags(self, config: &Config, cpus: u8, has_devices: bool) -> String {
-        let cpus = crate::util::cpus_flag_value(cpus, has_devices);
         match self {
-            GuestOs::Linux => format!("--kernel \"{}\" --cpus {cpus}", config.fw_bin.display()),
+            GuestOs::Linux => format!(
+                "--kernel \"{}\" --cpus {}",
+                config.fw_bin.display(),
+                crate::util::cpus_flag_value(cpus, has_devices)
+            ),
             // Cloud Hypervisor's Windows guide: UEFI only (CLOUDHV.fd) and
             // `kvm_hyperv=on` is always required.
             // https://github.com/cloud-hypervisor/cloud-hypervisor/blob/6406c0d107352a56a5a0ec91df8798ca671b79ce/docs/windows.md#L120-L136
+            // The same guide: Windows "was tested to support at least
+            // 39-bit address space", and hosts with more may need
+            // max_phys_bits (cloud-hypervisor defaults to 46). 39 bits is
+            // also no wider than common IOMMUs, so it covers VFIO too.
             GuestOs::Windows => format!(
-                "--firmware \"{}\" --cpus {cpus},kvm_hyperv=on",
+                "--firmware \"{}\" --cpus boot={cpus},max_phys_bits=39,kvm_hyperv=on",
                 config.uefi_fw_bin.display()
             ),
         }
@@ -318,19 +325,21 @@ mod tests {
         assert_eq!(
             flags,
             format!(
-                "--firmware \"{}\" --cpus boot=4,kvm_hyperv=on",
+                "--firmware \"{}\" --cpus boot=4,max_phys_bits=39,kvm_hyperv=on",
                 config.uefi_fw_bin.display()
             )
         );
     }
 
     #[test]
-    fn windows_with_devices_keeps_the_phys_bits_cap() {
+    fn windows_caps_phys_bits_at_39_with_devices_too() {
         let tmp = TempDir::new().unwrap();
         let config = config_in(&tmp);
         let flags = GuestOs::Windows.boot_flags(&config, 4, true);
-        assert!(flags.contains("--cpus boot=4,max_phys_bits="), "{flags}");
-        assert!(flags.ends_with(",kvm_hyperv=on"), "{flags}");
+        assert!(
+            flags.ends_with("--cpus boot=4,max_phys_bits=39,kvm_hyperv=on"),
+            "{flags}"
+        );
     }
 
     #[tokio::test]
