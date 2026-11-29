@@ -3,8 +3,10 @@
 # sysprep and shuts down, which ends the QEMU install.
 #
 # Every step logs to COM1, which QEMU writes to install-serial.log on the
-# host, so test-on-kvm-host.sh shows progress live. On any error it logs
-# "meda-setup: FAILED" and shuts down so the host stops waiting.
+# host, so test-on-kvm-host.sh shows progress live; long steps log every
+# 10 s and have a time budget. On any error it logs "meda-setup: FAILED"
+# and shuts down so the host stops waiting. The host fails the build if
+# this log goes quiet for 90 s.
 
 $ErrorActionPreference = 'Stop'
 # Progress bars make Invoke-WebRequest and Add-WindowsCapability very
@@ -75,16 +77,38 @@ Get-NetFirewallRule -DisplayGroup 'Windows Remote Management' -ErrorAction Silen
 Get-NetFirewallRule -DisplayGroup 'File and Printer Sharing' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
 Log 'RDP, WinRM and file sharing disabled'
 
-# SAC on the serial console (Cloud Hypervisor docs/windows.md).
 # Native commands do not raise PowerShell errors; check their exit codes.
 function Run([string]$exe, [string[]]$argv) {
     & $exe @argv | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "$exe $argv exited $LASTEXITCODE" }
 }
-Run bcdedit.exe @('/emssettings', 'EMSPORT:1', 'EMSBAUDRATE:115200')
-Run bcdedit.exe @('/ems', 'on')
-Run bcdedit.exe @('/bootems', 'on')
-Log 'EMS/SAC enabled on COM1'
+# COM1 carries boot progress (Cloudbase-Init's first-boot log and the
+# meda-boot status task below), so EMS/SAC stays off: EMS would hold the
+# port. No boot menu wait.
+Run bcdedit.exe @('/timeout', '0')
+Log 'boot menu timeout 0'
+
+# Run a process with a time budget, logging that it is still running every
+# 10 s so the host can tell slow from stuck. Throws on timeout or a
+# non-zero exit code. $watch, if given, is called every 10 s and may throw
+# (e.g. on an error log line) or return a progress string.
+function Wait-Step([string]$name, [int]$budget, [System.Diagnostics.Process]$proc, [scriptblock]$watch) {
+    $t0 = Get-Date
+    # Without touching Handle first, ExitCode of a Start-Process -PassThru
+    # process can read as empty after it exits.
+    $null = $proc.Handle
+    while (-not $proc.WaitForExit(10000)) {
+        $secs = [int]((Get-Date) - $t0).TotalSeconds
+        $extra = if ($watch) { & $watch } else { '' }
+        Log "$name still running (${secs}s) $extra"
+        if ($secs -gt $budget) {
+            try { $proc.Kill() } catch {}
+            throw "$name exceeded its ${budget}s budget"
+        }
+    }
+    if ($proc.ExitCode -ne 0) { throw "$name exit code $($proc.ExitCode)" }
+    Log "$name done in $([int]((Get-Date) - $t0).TotalSeconds)s"
+}
 
 # Headless CI runner settings: no first-run, OOBE or interactive prompts,
 # no updates or restarts mid-job, no sleep. Most come from GitHub's
@@ -137,6 +161,7 @@ Set-Reg "$cv\Device Metadata" PreventDeviceMetadataFromNetwork 1
 Set-Reg "$pol\MRT" DontOfferThroughWUAU 1
 Set-Reg 'HKLM:\System\CurrentControlSet\Services\WaaSMedicSvc' Start 4
 foreach ($svc in 'wuauserv', 'UsoSvc', 'DiagTrack', 'dmwappushservice', 'SysMain') {
+    Log "disabling service $svc"
     try {
         Stop-Service $svc -Force -ErrorAction Stop
         Set-Service $svc -StartupType Disabled -ErrorAction Stop
@@ -195,21 +220,93 @@ Log 'headless runner settings applied'
 # specialize pass and the service at boot).
 $msi = Join-Path $cfg 'CloudbaseInitSetup_x64.msi'
 Log "installing $msi"
-$p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList @(
+$p = Start-Process msiexec.exe -PassThru -ArgumentList @(
     '/i', "`"$msi`"", '/qn', '/l*v', 'C:\cloudbase-init-install.log',
-    'LOGGINGSERIALPORTNAME=COM1', 'RUN_SERVICE_AS_LOCAL_SYSTEM=1')
-if ($p.ExitCode -ne 0) { throw "msiexec exit code $($p.ExitCode)" }
+    'RUN_SERVICE_AS_LOCAL_SYSTEM=1')
+Wait-Step 'Cloudbase-Init install' 300 $p
 $confDir = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\conf'
 $conf = Get-Content (Join-Path $cfg 'cloudbase-init.conf') -Raw
 Set-Content -Path (Join-Path $confDir 'cloudbase-init.conf') -Value $conf
 # The specialize-pass run must not reboot or stop the service itself.
-$unattend = $conf -replace 'allow_reboot=true', "allow_reboot=false`r`nstop_service_on_exit=false"
+# It logs to COM1 so the host sees first-boot progress; the service run
+# leaves COM1 to the meda-boot status task.
+$unattend = $conf -replace 'allow_reboot=true', "allow_reboot=false`r`nstop_service_on_exit=false`r`nlogging_serial_port_settings=COM1,115200,N,8"
 Set-Content -Path (Join-Path $confDir 'cloudbase-init-unattend.conf') -Value $unattend
 Log 'Cloudbase-Init installed and configured'
+
+# meda-boot: at every boot, report on COM1 what the VM is doing until it is
+# ready for SSH, so the host can tell a slow boot from a stuck one. One
+# line per change of state, plus "alive" every 20 s; ends with
+# "meda-boot: ready" or "meda-boot: FAILED".
+$bootDir = 'C:\ProgramData\meda'
+New-Item -ItemType Directory -Force -Path $bootDir | Out-Null
+Set-Content -Path "$bootDir\boot-status.ps1" -Value @'
+$ErrorActionPreference = 'Continue'
+$port = $null
+for ($i = 0; $i -lt 30 -and -not $port; $i++) {
+    try { $port = [System.IO.Ports.SerialPort]::new('COM1', 115200); $port.Open() }
+    catch { $port = $null; Start-Sleep 2 }
+}
+function Say([string]$m) { if ($port) { $port.WriteLine("meda-boot: $m") } }
+$cbiLog = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\log\cloudbase-init.log'
+$last = ''
+$lastAlive = Get-Date
+$t0 = Get-Date
+Say "start, uptime $([int]((Get-Date) - (Get-CimInstance Win32_OperatingSystem).LastBootUpTime).TotalSeconds)s"
+while (((Get-Date) - $t0).TotalSeconds -lt 1200) {
+    $cbi = (Get-Service cloudbase-init -ErrorAction SilentlyContinue).Status
+    $sshd = (Get-Service sshd -ErrorAction SilentlyContinue).Status
+    $key = Test-Path 'C:\ProgramData\ssh\administrators_authorized_keys'
+    $ip = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.IPAddress -ne '127.0.0.1' -and $_.PrefixOrigin -ne 'WellKnown' }).IPAddress -join ','
+    $tail = ''
+    if (Test-Path $cbiLog) { $tail = (Get-Content $cbiLog -Tail 1 -ErrorAction SilentlyContinue) -replace '\s+', ' ' }
+    if ($tail.Length -gt 160) { $tail = $tail.Substring(0, 160) }
+    $state = "cloudbase-init=$cbi sshd=$sshd key=$key ip=$ip | $tail"
+    if ($state -ne $last) { Say $state; $last = $state; $lastAlive = Get-Date }
+    elseif (((Get-Date) - $lastAlive).TotalSeconds -ge 20) { Say 'alive'; $lastAlive = Get-Date }
+    if ($sshd -eq 'Running' -and $key -and $cbi -ne 'Running' -and $cbi -ne 'StartPending') {
+        Say "ready after $([int]((Get-Date) - $t0).TotalSeconds)s"
+        break
+    }
+    Start-Sleep 2
+}
+if ($port) { $port.Close() }
+'@
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File $bootDir\boot-status.ps1"
+Register-ScheduledTask -TaskName 'meda-boot-status' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) `
+    -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+Log 'meda-boot status task registered'
+
+# Defender: CI images do not scan every build file (actions/runner-images
+# Configure-WindowsDefender.ps1); real-time scanning and first-boot scans
+# are a large part of a cold boot.
+foreach ($pref in @(
+        @{DisableRealtimeMonitoring = $true}, @{DisableBehaviorMonitoring = $true},
+        @{DisableIOAVProtection = $true}, @{DisableScriptScanning = $true},
+        @{DisableArchiveScanning = $true}, @{DisableCatchupFullScan = $true},
+        @{DisableCatchupQuickScan = $true}, @{DisableScanningNetworkFiles = $true},
+        @{MAPSReporting = 0}, @{SubmitSamplesConsent = 2}, @{ScanScheduleDay = 8},
+        @{SignatureDisableUpdateOnStartupWithoutEngine = $true},
+        @{ExclusionPath = @('C:\')})) {
+    try { Set-MpPreference @pref -ErrorAction Stop } catch { Log "WARN: Set-MpPreference $($pref.Keys): $_" }
+}
+Log 'Defender scanning off'
 
 # The host takes this line as success once QEMU exits. sysprep shuts the
 # machine down when it succeeds; if it returns instead, it failed.
 Log 'sysprep: generalize and shut down'
-$p = Start-Process C:\Windows\System32\Sysprep\sysprep.exe -Wait -PassThru -ArgumentList @(
+$panther = 'C:\Windows\System32\Sysprep\Panther'
+$p = Start-Process C:\Windows\System32\Sysprep\sysprep.exe -PassThru -ArgumentList @(
     "/generalize", "/oobe", "/shutdown", "/quiet", "/unattend:`"$confDir\Unattend.xml`"")
-throw "sysprep returned (exit code $($p.ExitCode)); see C:\Windows\System32\Sysprep\Panther\setuperr.log"
+# Progress: the last line of setupact.log. Any line in setuperr.log is a
+# failure; sysprep would otherwise sit there until the budget runs out.
+Wait-Step 'sysprep' 900 $p {
+    $err = Get-Content "$panther\setuperr.log" -ErrorAction SilentlyContinue | Select-Object -First 3
+    if ($err) { throw "sysprep errors: $($err -join ' / ')" }
+    (Get-Content "$panther\setupact.log" -Tail 1 -ErrorAction SilentlyContinue) -replace '\s+', ' '
+}
+# sysprep exited 0; it may leave the power-off to Windows. Give that two
+# minutes, then report it as a failure.
+for ($i = 0; $i -lt 12; $i++) { Log 'sysprep done, waiting for shutdown'; Start-Sleep 10 }
+throw "sysprep exited 0 but the machine did not shut down; see $panther\setupact.log"

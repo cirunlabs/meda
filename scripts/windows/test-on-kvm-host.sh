@@ -40,8 +40,19 @@
 # PATH with cargo (rustup), and apt packages qemu-system-x86 qemu-utils
 # ovmf genisoimage sudo.
 #
-# Environment: WORK, MEM (4G), CPUS (2), INSTALL_TIMEOUT (7200 s),
-# SSH_TIMEOUT (1800 s).
+# Fail fast: the build fails as soon as neither the serial log nor the
+# screen has changed for STALL_SECONDS (90); once meda-setup.ps1 runs (it
+# logs every step, and every 10 s during long ones) the serial log alone
+# must keep moving. A meda boot fails when CH dies, when there is no serial
+# output within BOOT_FIRST_OUTPUT (120 s), when the serial log is quiet
+# for BOOT_STALL (120 s), or when SSH does not answer 30 s after the guest
+# reports ready. Each failure saves a screenshot (build) and prints the
+# last serial lines. Evidence lands in $WORK/evidence/.
+#
+# Environment: WORK, MEM (4G), CPUS (2), STALL_SECONDS (90),
+# BOOT_FIRST_OUTPUT (120), BOOT_STALL (120), INSTALL_BUDGET (3600 s until
+# meda-setup.ps1 starts), SETUP_BUDGET (1800 s for meda-setup.ps1 and
+# sysprep), SSH_TIMEOUT (900 s per boot).
 
 set -euo pipefail
 
@@ -64,8 +75,12 @@ REPO=$(cd "$HERE/../.." && pwd)
 export WORK=${WORK:-/var/lib/meda-windows-test}
 export MEM=${MEM:-4G}
 export CPUS=${CPUS:-2}
-export INSTALL_TIMEOUT=${INSTALL_TIMEOUT:-7200}
-export SSH_TIMEOUT=${SSH_TIMEOUT:-1800}
+export STALL_SECONDS=${STALL_SECONDS:-90}
+export BOOT_FIRST_OUTPUT=${BOOT_FIRST_OUTPUT:-120}
+export BOOT_STALL=${BOOT_STALL:-120}
+export INSTALL_BUDGET=${INSTALL_BUDGET:-3600}
+export SETUP_BUDGET=${SETUP_BUDGET:-1800}
+export SSH_TIMEOUT=${SSH_TIMEOUT:-900}
 
 # --- Pinned downloads -------------------------------------------------------
 # Neither Microsoft nor virtio-win publishes a sha256 for these ISOs; the
@@ -325,6 +340,63 @@ inner_cleanup() {
     exit "$rc"
 }
 
+# Stop the install now and leave the evidence: screenshot (PNG), the last
+# serial lines, and the reason in results.md.
+install_failed() { # reason
+    local reason=$1 ev="$WORK/evidence"
+    mkdir -p "$ev"
+    if python3 -I "$HERE/qmp.py" "$BUILD/qmp.sock" screendump "$ev/install-failure.ppm" 2>/dev/null; then
+        python3 -I "$HERE/qmp.py" - topng "$ev/install-failure.ppm" "$ev/install-failure.png" && rm -f "$ev/install-failure.ppm"
+    fi
+    cp "$BUILD/install-serial.log" "$ev/install-serial.log" 2>/dev/null || true
+    log "INSTALL FAILED: $reason"
+    log "last serial lines:"
+    tail -n 30 "$BUILD/install-serial.log" 2>/dev/null | tr -d '\r' | sed 's/^/    /'
+    result "- Image build: FAIL after $((SECONDS - ${INSTALL_T0:-$SECONDS}))s: $reason"
+    [[ ! -f "$ev/install-failure.png" ]] || result "  - screenshot: $ev/install-failure.png"
+    result "  - serial log: $ev/install-serial.log"
+    exit 1
+}
+
+# Wait for a meda VM to answer SSH, watching it the whole time. Returns 0
+# when SSH as cirun runs PowerShell, and sets BOOT_TIMES to the milestones.
+# Returns 1 as soon as the VM is dead, silent or stuck, after printing why.
+BOOT_TIMES=""
+BOOT_FAIL=""
+watch_boot() { # name host budget [restored]
+    local name=$1 host=$2 budget=$3 restored=${4:-} t0=$SECONDS
+    local log_f="$MEDA_VM_DIR/$name/ch.log" pid size=0 new_size last_change=$SECONDS
+    local first="" cbi="" boot2="" ready="" now
+    BOOT_TIMES="" BOOT_FAIL=""
+    pid=$(cat "$MEDA_VM_DIR/$name/pid" 2>/dev/null || true)
+    while :; do
+        now=$((SECONDS - t0))
+        if ssh_cmd "$host" powershell -NoProfile -Command "exit 0" 2>/dev/null; then
+            BOOT_TIMES="first serial ${first:--}s, Cloudbase-Init first-boot pass ${cbi:--}s, meda-boot after reboot ${boot2:--}s, guest ready ${ready:--}s, SSH ${now}s"
+            return 0
+        fi
+        if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then BOOT_FAIL="cloud-hypervisor exited"; break; fi
+        new_size=$(stat -c %s "$log_f" 2>/dev/null || echo 0)
+        if ((new_size != size)); then size=$new_size; last_change=$SECONDS; fi
+        if [[ -z "$restored" ]]; then
+            [[ -n "$first" || $size -eq 0 ]] || first=$now
+            [[ -n "$cbi" ]] || ! grep -qai 'cloudbaseinit' "$log_f" 2>/dev/null || cbi=$now
+            [[ -n "$boot2" ]] || ! grep -qa 'meda-boot: start' "$log_f" 2>/dev/null || boot2=$now
+            [[ -n "$ready" ]] || ! grep -qa 'meda-boot: ready' "$log_f" 2>/dev/null || ready=$now
+            if grep -qa 'meda-boot: FAILED' "$log_f" 2>/dev/null; then BOOT_FAIL="guest reported $(grep -a 'meda-boot: FAILED' "$log_f" | tail -1 | tr -d '\r')"; break; fi
+            if [[ -z "$first" ]] && ((now > BOOT_FIRST_OUTPUT)); then BOOT_FAIL="no serial output within ${BOOT_FIRST_OUTPUT}s"; break; fi
+            if [[ -n "$first" ]] && ((SECONDS - last_change > BOOT_STALL)); then BOOT_FAIL="serial quiet for ${BOOT_STALL}s"; break; fi
+            if [[ -n "$ready" ]] && ((now - ready > 30)); then BOOT_FAIL="guest reports ready but SSH fails 30s later"; break; fi
+        fi
+        if ((now > budget)); then BOOT_FAIL="no SSH within ${budget}s"; break; fi
+        sleep 2
+    done
+    log "BOOT FAILED ($name): $BOOT_FAIL; last serial lines:"
+    tail -n 40 "$log_f" 2>/dev/null | tr -d '\r' | sed 's/^/    /'
+    mkdir -p "$WORK/evidence" && cp "$log_f" "$WORK/evidence/$name-serial.log" 2>/dev/null || true
+    return 1
+}
+
 build_image() {
     if [[ -f "$DISK.done" ]]; then log "reusing built image $DISK"; return; fi
     local ovmf_code ovmf_vars f
@@ -349,8 +421,9 @@ build_image() {
     : >"$serial"; rm -f "$qmp"
     mkdir -p "$BUILD/screens"
 
-    log "QEMU install starting (serial log: $serial, screenshots: $BUILD/screens)"
+    log "QEMU install starting (serial log: $serial)"
     local t0=$SECONDS
+    INSTALL_T0=$SECONDS
     qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp "$CPUS" -m 4096 \
         -drive if=pflash,format=raw,readonly=on,file="$ovmf_code" \
         -drive if=pflash,format=raw,file="$BUILD/OVMF_VARS.fd" \
@@ -368,14 +441,40 @@ build_image() {
     for _ in $(seq 50); do [[ -S "$qmp" ]] && break; sleep 0.2; done
     # Get past OVMF's "Press any key to boot from CD or DVD".
     python3 -I "$HERE/qmp.py" "$qmp" press-enter 30 || true
-    local last_shot=$SECONDS
+    # Watchdog: fail within STALL_SECONDS of the install going quiet.
+    local last_change=$SECONDS last_report=$SECONDS size=0 new_size hash="" new_hash
+    local setup_start="" shot="$BUILD/screens/now.ppm"
     while kill -0 "$QEMU_PID" 2>/dev/null; do
-        ((SECONDS - t0 < INSTALL_TIMEOUT)) || die "install did not finish in ${INSTALL_TIMEOUT}s; screenshots in $BUILD/screens"
-        if grep -q 'meda-setup: FAILED' "$serial"; then die "meda-setup.ps1 failed: $(grep 'meda-setup: FAILED' "$serial")"; fi
-        if ((SECONDS - last_shot >= 60)); then
-            python3 -I "$HERE/qmp.py" "$qmp" screendump "$BUILD/screens/$((SECONDS - t0)).ppm" 2>/dev/null || true
-            log "install running for $((SECONDS - t0))s"
-            last_shot=$SECONDS
+        if grep -q 'meda-setup: FAILED' "$serial"; then
+            install_failed "meda-setup.ps1 failed: $(grep -a 'meda-setup: FAILED' "$serial" | tail -1 | tr -d '\r')"
+        fi
+        new_size=$(stat -c %s "$serial")
+        if ((new_size != size)); then size=$new_size; last_change=$SECONDS; fi
+        if [[ -z "$setup_start" ]] && grep -q 'meda-setup: start' "$serial"; then
+            setup_start=$SECONDS
+            result "  - Windows Setup to first logon: $((SECONDS - t0))s"
+        fi
+        if [[ -z "$setup_start" ]]; then
+            # Before meda-setup.ps1 there is no serial output; the screen
+            # (setup progress, spinners) shows Windows is moving.
+            if python3 -I "$HERE/qmp.py" "$qmp" screendump "$shot" 2>/dev/null; then
+                new_hash=$(sha256sum "$shot" | cut -c1-64)
+                if [[ "$new_hash" != "$hash" ]]; then hash=$new_hash; last_change=$SECONDS; fi
+            fi
+            ((SECONDS - t0 < INSTALL_BUDGET)) || install_failed "Windows Setup did not reach first logon within ${INSTALL_BUDGET}s"
+        else
+            ((SECONDS - setup_start < SETUP_BUDGET)) || install_failed "meda-setup.ps1 and sysprep did not finish within ${SETUP_BUDGET}s"
+        fi
+        if ((SECONDS - last_change > STALL_SECONDS)); then
+            if [[ -z "$setup_start" ]]; then
+                install_failed "no serial output and no screen change for ${STALL_SECONDS}s (a dialog waiting for input?)"
+            else
+                install_failed "meda-setup.ps1 went quiet for ${STALL_SECONDS}s (it logs at least every 10 s)"
+            fi
+        fi
+        if ((SECONDS - last_report >= 30)); then
+            log "install: $((SECONDS - t0))s, last change $((SECONDS - last_change))s ago, ${setup_start:+meda-setup running}${setup_start:-Windows Setup}"
+            last_report=$SECONDS
         fi
         sleep 5
     done
@@ -383,7 +482,8 @@ build_image() {
     QEMU_PID=""
     stop_tail
     if grep -q 'meda-setup: FAILED' "$serial"; then die "meda-setup.ps1 failed: $(grep 'meda-setup: FAILED' "$serial")"; fi
-    grep -q 'meda-setup: sysprep' "$serial" || die "QEMU exited before meda-setup.ps1 reached sysprep"
+    grep -q 'meda-setup: sysprep' "$serial" || install_failed "QEMU exited before meda-setup.ps1 reached sysprep"
+    [[ -z "$setup_start" ]] || result "  - meda-setup.ps1 + sysprep: $((SECONDS - setup_start))s"
     touch "$DISK.done"
     result "- Image build: OK in $((SECONDS - t0))s (QEMU install + setup + sysprep)"
     if grep -q 'meda-setup: WARN' "$serial"; then
@@ -405,18 +505,6 @@ ssh_cmd() { # host command...
     local host=$1; shift
     ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
         -o ConnectTimeout=5 -o LogLevel=ERROR "cirun@$host" "$@"
-}
-
-# Wait until SSH as cirun runs a PowerShell command; prints seconds waited.
-wait_ssh() { # host deadline_seconds
-    local host=$1 limit=$2 t0=$SECONDS
-    while ((SECONDS - t0 < limit)); do
-        if ssh_cmd "$host" powershell -NoProfile -Command "exit 0" 2>/dev/null; then
-            echo $((SECONDS - t0)); return 0
-        fi
-        sleep 2
-    done
-    return 1
 }
 
 # meda run --json; the summary is its last stdout line. Claims the netns
@@ -500,7 +588,7 @@ cold_boot() { # label disk-format [extra meda run args]
     local label=$1 fmt=$2 name="w-$1"
     shift 2
     log "cold boot ($label, --disk-format $fmt $*)"
-    local t0=$SECONDS out host ssh_s
+    local t0=$SECONDS out host
     if ! out=$(meda_run "$name" --disk-format "$fmt" "$@"); then
         result "- Cold boot $label: FAIL, meda run errored (see output above; serial: $MEDA_VM_DIR/$name/ch.log)"
         delete_vm "$name"
@@ -509,14 +597,15 @@ cold_boot() { # label disk-format [extra meda run args]
     host=$(json_field "$out" host)
     local t_run=$((SECONDS - t0))
     stream_serial "$name"
-    if ssh_s=$(wait_ssh "$host" "$SSH_TIMEOUT"); then
+    if watch_boot "$name" "$host" "$SSH_TIMEOUT"; then
         stop_tail
         result "- Cold boot $label: OK, SSH as cirun + PowerShell after $((SECONDS - t0))s (meda run returned in ${t_run}s)"
+        result "  - $label boot timeline: $BOOT_TIMES"
         { grep -o -- '--disk path=[^ ]*' "$MEDA_VM_DIR/$name/start.sh" || true; } | sed "s/^/  - $label root disk flag: /" >>"$RESULTS"
         inspect_guest "$name" "$host" "$label"
     else
         stop_tail
-        result "- Cold boot $label: FAIL, no SSH within ${SSH_TIMEOUT}s; last serial lines:"
+        result "- Cold boot $label: FAIL after $((SECONDS - t0))s: $BOOT_FAIL; last serial lines:"
         tail -n 30 "$MEDA_VM_DIR/$name/ch.log" 2>/dev/null | sed 's/^/    > /' >>"$RESULTS"
     fi
     delete_vm "$name"
@@ -525,10 +614,38 @@ cold_boot() { # label disk-format [extra meda run args]
 snapshot_restore() {
     log "snapshot/restore (MEDA_EXPERIMENTAL_WINDOWS_SNAPSHOT=1)"
     export MEDA_EXPERIMENTAL_WINDOWS_SNAPSHOT=1
-    local t0=$SECONDS out host ssh_s
+    local t0=$SECONDS out host
     # First run: cold-boots the hidden template, waits for its sshd,
-    # snapshots it, then clones and restores w-snap1.
-    if ! out=$(meda_run w-snap1); then
+    # snapshots it, then clones and restores w-snap1. meda blocks for all of
+    # that, so it runs in the background while the template is watched.
+    local outf="$WORK/meda-run-w-snap1.out" mpid tpl="" tpl_pid="" size=0 new_size last_change=$SECONDS why=""
+    meda_run w-snap1 >"$outf" &
+    mpid=$!
+    while kill -0 "$mpid" 2>/dev/null; do
+        [[ -n "$tpl" ]] || tpl=$(ls -d "$MEDA_VM_DIR"/__tpl_* 2>/dev/null | head -1)
+        if [[ -n "$tpl" ]]; then
+            [[ -n "$tpl_pid" ]] || tpl_pid=$(cat "$tpl/pid" 2>/dev/null || true)
+            new_size=$(stat -c %s "$tpl/ch.log" 2>/dev/null || echo 0)
+            if ((new_size != size)); then size=$new_size; last_change=$SECONDS; fi
+            # Once snapshotted, the template is stopped on purpose.
+            if [[ ! -d "$tpl/snapshot" ]]; then
+                if [[ -n "$tpl_pid" ]] && ! kill -0 "$tpl_pid" 2>/dev/null; then why="template cloud-hypervisor exited"; fi
+                if ((size == 0 && SECONDS - t0 > BOOT_FIRST_OUTPUT)); then why="template: no serial output within ${BOOT_FIRST_OUTPUT}s"; fi
+                if ((size > 0 && SECONDS - last_change > BOOT_STALL)); then why="template serial quiet for ${BOOT_STALL}s"; fi
+            fi
+        fi
+        ((SECONDS - t0 < SSH_TIMEOUT + 300)) || why="template build + restore took over $((SSH_TIMEOUT + 300))s"
+        if [[ -n "$why" ]]; then
+            kill "$mpid" 2>/dev/null || true
+            wait "$mpid" 2>/dev/null || true
+            log "SNAPSHOT FAILED: $why; last template serial lines:"
+            tail -n 40 "$tpl/ch.log" 2>/dev/null | tr -d '\r' | sed 's/^/    /'
+            result "- Snapshot/restore: FAIL after $((SECONDS - t0))s: $why"
+            unset MEDA_EXPERIMENTAL_WINDOWS_SNAPSHOT; return
+        fi
+        sleep 2
+    done
+    if ! wait "$mpid" || ! out=$(tail -n 1 "$outf") || [[ -z "$out" ]]; then
         result "- Snapshot/restore: FAIL, template build or first restore errored (see output above)"
         unset MEDA_EXPERIMENTAL_WINDOWS_SNAPSHOT; return
     fi
@@ -536,11 +653,12 @@ snapshot_restore() {
     result "- Template build + first restore: meda run returned in $((SECONDS - t0))s"
     local snapdir; snapdir=$(ls -d "$MEDA_VM_DIR"/__tpl_*/snapshot 2>/dev/null | head -1)
     [[ -z "$snapdir" ]] || result "  - snapshot size: $(du -sh --apparent-size "$snapdir" | cut -f1) apparent, $(du -sh "$snapdir" | cut -f1) on disk"
-    if ssh_s=$(wait_ssh "$host" 300); then
-        result "- Restored clone w-snap1: OK, SSH + PowerShell ${ssh_s}s after meda run returned"
+    local t1=$SECONDS
+    if watch_boot w-snap1 "$host" 60 restored; then
+        result "- Restored clone w-snap1: OK, SSH + PowerShell $((SECONDS - t1))s after meda run returned"
         inspect_guest w-snap1 "$host" restored
     else
-        result "- Restored clone w-snap1: FAIL, no SSH within 300s after restore; last serial lines:"
+        result "- Restored clone w-snap1: FAIL: $BOOT_FAIL; last serial lines:"
         tail -n 30 "$MEDA_VM_DIR/w-snap1/ch.log" 2>/dev/null | sed 's/^/    > /' >>"$RESULTS"
     fi
     # Second run: the template exists, so this is the pure restore path.
@@ -548,10 +666,10 @@ snapshot_restore() {
     if out=$(meda_run w-snap2); then
         host=$(json_field "$out" host)
         local t_run=$((SECONDS - t0))
-        if ssh_s=$(wait_ssh "$host" 300); then
+        if watch_boot w-snap2 "$host" 60 restored; then
             result "- Restore from ready template (w-snap2): OK, meda run ${t_run}s, SSH-ready $((SECONDS - t0))s total"
         else
-            result "- Restore from ready template (w-snap2): FAIL, no SSH within 300s"
+            result "- Restore from ready template (w-snap2): FAIL: $BOOT_FAIL"
         fi
     else
         result "- Restore from ready template (w-snap2): FAIL, meda run errored"
