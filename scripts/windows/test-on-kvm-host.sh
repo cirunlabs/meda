@@ -476,6 +476,14 @@ validate_checkpoints() {
     [[ $have != none ]] || return 0
     for st in installed configured sealed; do
         checkpoint_reached "$st" || break
+        # Checkpoints from before input tracking have no inputs file. The
+        # prepare stage has not changed since then, so an "installed" one
+        # is adopted; later ones are rebuilt.
+        if [[ $st == installed && ! -f "$BUILD/inputs-$st" ]]; then
+            log "adopting checkpoint 'installed' made before input tracking"
+            stage_inputs installed >"$BUILD/inputs-installed"
+            continue
+        fi
         if [[ "$(cat "$BUILD/inputs-$st" 2>/dev/null)" != "$(stage_inputs "$st")" ]]; then
             local prev=none
             [[ $st == configured ]] && prev=installed
