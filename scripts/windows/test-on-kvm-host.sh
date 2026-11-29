@@ -115,6 +115,12 @@ PWSH_SHA256='7d8daea48b450d4d62fcd1ac4d6faa7ac2db5e11aba5061ee81b7496adca8c07'
 GO_VERSION=1.26.11
 GO_URL="https://go.dev/dl/go${GO_VERSION}.windows-amd64.zip"
 GO_SHA256='71ae086f0137e665f855a811cc119152b6a783e0bbc1b906e709f46d80141eb0'
+# GitHub Actions runner baked into C:\actions-runner; the version the
+# provisioner uses. sha256 matches GitHub's asset digest and the SHA in
+# the release notes.
+RUNNER_VERSION=2.338.2
+RUNNER_URL="https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-win-x64-${RUNNER_VERSION}.zip"
+RUNNER_SHA256='a1f17aa987fc8158bc7521d284912267a0d01b7c2c4684b33c86783b5e8221cc'
 # meda downloads oras at bootstrap without a pin; the namespace has no
 # internet, so it is fetched here against oras' published checksums file.
 ORAS_URL='https://github.com/oras-project/oras/releases/download/v1.2.3/oras_1.2.3_linux_amd64.tar.gz'
@@ -298,6 +304,7 @@ outer_main() {
             fetch "$GIT_URL" "$GIT_SHA256" "$DL/Git-64-bit.exe"
             fetch "$PWSH_URL" "$PWSH_SHA256" "$DL/PowerShell-x64.msi"
             fetch "$GO_URL" "$GO_SHA256" "$DL/go.zip"
+            fetch "$RUNNER_URL" "$RUNNER_SHA256" "$DL/actions-runner.zip"
         fi
     fi
     seed_meda_assets
@@ -466,7 +473,7 @@ stage_inputs() { # installed|configured|sealed
         if [[ $1 != installed ]]; then
             section "$c" "$z"
             cat "$HERE/cloudbase-init.conf"
-            echo "$CBI_SHA256 $GIT_SHA256 $PWSH_SHA256 $GO_VERSION $GO_SHA256"
+            echo "$CBI_SHA256 $GIT_SHA256 $PWSH_SHA256 $GO_VERSION $GO_SHA256 $RUNNER_VERSION $RUNNER_SHA256"
         fi
         if [[ $1 == sealed ]]; then
             section "$z" ""
@@ -522,8 +529,9 @@ make_config_iso() { # stage
     local stage=$1 cfg="$BUILD/config"
     rm -rf "$cfg"; mkdir -p "$cfg"
     cp "$HERE/meda-setup.ps1" "$HERE/cloudbase-init.conf" "$DL/CloudbaseInitSetup_x64.msi" "$DL/Git-64-bit.exe" \
-        "$DL/PowerShell-x64.msi" "$DL/go.zip" "$cfg/"
+        "$DL/PowerShell-x64.msi" "$DL/go.zip" "$DL/actions-runner.zip" "$cfg/"
     echo "$GO_VERSION" >"$cfg/go-version.txt"
+    echo "$RUNNER_VERSION" >"$cfg/runner-version.txt"
     echo "$WIN_DRV" >"$cfg/win-drv.txt"
     echo "$stage" >"$cfg/stage.txt"
     if [[ $stage == prepare ]]; then
@@ -761,6 +769,8 @@ inspect_guest() { # name host label
         "tool_cache=" + [Environment]::GetEnvironmentVariable("RUNNER_TOOL_CACHE", "Machine")
         "go_cached=" + ((Get-ChildItem "C:\actions-runner\_work\_tool\go" -Filter *.complete -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) -join ",")
         "defender_realtime=" + (Get-MpComputerStatus -ErrorAction SilentlyContinue).RealTimeProtectionEnabled
+        "runner=" + (Get-Content C:\actions-runner\.meda-runner-version -ErrorAction SilentlyContinue) + " config.cmd=" + (Test-Path C:\actions-runner\config.cmd)
+        "w32time=" + (Get-Service W32Time).Status
         "autologon_count=" + ((Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon").AutoLogonCount)
     ' 2>&1) || out="ssh command failed: $out"
     printf '%s\n' "$out" | sed "s/^/[$label guest] /"

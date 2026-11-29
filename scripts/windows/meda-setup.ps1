@@ -424,6 +424,35 @@ $pwsh = 'C:\Program Files\PowerShell\7\pwsh.exe'
 if (-not (Test-Path $pwsh)) { throw "PowerShell 7 installed but $pwsh is missing" }
 Log "pwsh: $(& $pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()')"
 
+# GitHub Actions runner, baked in so provisioning can skip its ~100 MB
+# download. Version and layout are what the provisioner expects: the
+# release zip extracted into C:\actions-runner (config.cmd at the top).
+# .meda-runner-version tells the provisioner which version is there.
+$runnerDir = 'C:\actions-runner'
+$runnerVersion = (Get-Content (Join-Path $cfg 'runner-version.txt') -Raw).Trim()
+New-Item -ItemType Directory -Force -Path $runnerDir | Out-Null
+$t = Get-Date
+Run "$env:SystemRoot\System32\tar.exe" @('-xf', (Join-Path $cfg 'actions-runner.zip'), '-C', $runnerDir)
+foreach ($f in 'config.cmd', 'run.cmd', 'bin\Runner.Listener.exe') {
+    if (-not (Test-Path (Join-Path $runnerDir $f))) { throw "runner extract is missing $f" }
+}
+Set-Content -Path (Join-Path $runnerDir '.meda-runner-version') -Value $runnerVersion -NoNewline
+# Runners configure themselves in place (and may run as another account).
+Run icacls.exe @($runnerDir, '/grant', '*S-1-5-32-545:(OI)(CI)M', '/T', '/Q')
+Log "actions runner $runnerVersion at $runnerDir ($([int]((Get-Date) - $t).TotalSeconds)s)"
+
+# Windows Time: a VM restored from a snapshot wakes up with the template's
+# clock. Poll NTP every 60 s and allow any size of correction, so the clock
+# is right within about a minute of a restore (given internet access).
+$w32 = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time'
+Set-Reg "$w32\Parameters" Type 'NTP' String
+Set-Reg "$w32\Parameters" NtpServer 'time.windows.com,0x9' String
+Set-Reg "$w32\TimeProviders\NtpClient" SpecialPollInterval 60
+Set-Reg "$w32\Config" MaxPosPhaseCorrection 0xFFFFFFFF
+Set-Reg "$w32\Config" MaxNegPhaseCorrection 0xFFFFFFFF
+try { Set-Service W32Time -StartupType Automatic -ErrorAction Stop } catch { Log "WARN: W32Time startup type: $_" }
+Log 'Windows Time: NTP every 60 s, unlimited correction'
+
 # Runner tool cache with Go pre-seeded, so actions/setup-go finds it
 # instead of downloading and unzipping. Layout from @actions/tool-cache:
 # <cache>\go\<version>\x64 plus an empty <cache>\go\<version>\x64.complete.

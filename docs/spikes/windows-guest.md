@@ -91,6 +91,19 @@ with a screenshot (build) and the last serial lines in
 | Checkpoint reuse | A checkpoint built from older scripts or pins | Each checkpoint records a hash of its inputs (its section of meda-setup.ps1, the answer file, configs, pins). On `RESUME=1` a mismatch rewinds to the last matching checkpoint |
 | Import | Hashing a 40 GB sparse disk takes time | Done once per built disk; later runs skip it (size + mtime stamp) |
 
+## What the image gives a provisioner
+
+For a provisioner that configures GitHub Actions runners over SSH:
+
+| Item | Where | Notes |
+|---|---|---|
+| Actions runner 2.338.2 | `C:\actions-runner` (the release zip extracted; `config.cmd`, `run.cmd`, `bin\Runner.Listener.exe`) | `C:\actions-runner\.meda-runner-version` holds `2.338.2`. A provisioner whose runner version matches can skip the download and run `config.cmd` there. All users may write the directory |
+| Tool cache | `C:\actions-runner\_work\_tool`, `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY` set machine-wide | Go 1.26.11 seeded (`go\1.26.11\x64` plus `x64.complete`) |
+| Shells and tools | Windows PowerShell 5.1, PowerShell 7.6.10 (`pwsh` on PATH), Git 2.56.1, tar.exe | |
+| User | `cirun`, Administrators, meda's key in `administrators_authorized_keys` | Password random and unknown; set one at provision time for auto-logon |
+| Auto-logon | Set `AutoAdminLogon`, `DefaultUserName`, `DefaultPassword`, reboot | AutoLogonCount is removed in the image and again by user-data |
+| Clock | NTP every 60 s with unlimited correction | A restored clone keeps the template's time until the first poll |
+
 ## Pinned inputs
 
 | Input | Version | sha256 | Note |
