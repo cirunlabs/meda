@@ -189,13 +189,18 @@ GET /api/v1/images
       "name": "ubuntu",
       "tag": "latest",
       "registry": "ghcr.io",
+      "org": "cirunlabs",
       "size": "1.2G",
-      "created": "2024-01-15T10:30:00Z"
+      "created": "2024-01-15T10:30:00Z",
+      "os": "linux"
     }
   ],
   "count": 1
 }
 ```
+
+`os` is `linux` or `windows`, from the image's metadata (images without
+it are `linux`).
 
 ### Pull Image
 

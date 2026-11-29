@@ -37,8 +37,11 @@ pub struct ImageInfo {
     pub name: String,
     pub tag: String,
     pub registry: String,
+    pub org: String,
     pub size: String,
     pub created: String,
+    /// Guest OS (`linux` or `windows`), see [`crate::guest::GuestOs`].
+    pub os: String,
 }
 
 #[derive(Serialize)]
@@ -1262,86 +1265,71 @@ pub async fn remove(
     Ok(())
 }
 
-/// List cached images
-pub async fn list(config: &Config, json: bool) -> Result<()> {
-    config.ensure_dirs()?;
-
+/// Every image in the local store, with its guest OS.
+pub fn collect_images(config: &Config) -> Result<Vec<ImageInfo>> {
     let images_dir = config.asset_dir.join("images");
-
-    if !images_dir.exists() {
-        if json {
-            println!("[]");
-        } else {
-            info!("No images found");
-        }
-        return Ok(());
-    }
-
     let mut images = Vec::new();
-
-    // Walk through registry/org/name/tag structure
-    for registry_entry in fs::read_dir(&images_dir)? {
-        let registry_entry = registry_entry?;
-        let registry_path = registry_entry.path();
-
-        if registry_path.is_dir() {
-            let registry_name = registry_path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .replace("_", ".");
-
-            for org_entry in fs::read_dir(&registry_path)? {
-                let org_entry = org_entry?;
-                let org_path = org_entry.path();
-
-                if org_path.is_dir() {
-                    for name_entry in fs::read_dir(&org_path)? {
-                        let name_entry = name_entry?;
-                        let name_path = name_entry.path();
-
-                        if name_path.is_dir() {
-                            for tag_entry in fs::read_dir(&name_path)? {
-                                let tag_entry = tag_entry?;
-                                let tag_path = tag_entry.path();
-
-                                if tag_path.is_dir() {
-                                    if let Ok(manifest) = ImageManifest::load(&tag_path) {
-                                        // Calculate total size of artifacts
-                                        let mut total_size = 0u64;
-                                        let artifact_dir = crate::image_store::artifact_dir(
-                                            config, &tag_path, &manifest,
-                                        );
-                                        for artifact_file in manifest.artifacts.values() {
-                                            let artifact_path = artifact_dir.join(artifact_file);
-                                            if let Ok(metadata) = fs::metadata(&artifact_path) {
-                                                total_size += metadata.len();
-                                            }
-                                        }
-
-                                        let size = format!(
-                                            "{:.2} MB",
-                                            total_size as f64 / 1024.0 / 1024.0
-                                        );
-                                        let created_str =
-                                            crate::util::format_timestamp(manifest.created);
-
-                                        images.push(ImageInfo {
-                                            name: manifest.name,
-                                            tag: manifest.tag,
-                                            registry: registry_name.clone(),
-                                            size,
-                                            created: created_str,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
+    if !images_dir.exists() {
+        return Ok(images);
+    }
+    let dirs = |p: &Path| -> Result<Vec<PathBuf>> {
+        let mut v = Vec::new();
+        for e in fs::read_dir(p)? {
+            let path = e?.path();
+            if path.is_dir() {
+                v.push(path);
+            }
+        }
+        Ok(v)
+    };
+    // registry/org/name/tag
+    for registry_path in dirs(&images_dir)? {
+        let registry_name = registry_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace("_", ".");
+        for org_path in dirs(&registry_path)? {
+            for name_path in dirs(&org_path)? {
+                for tag_path in dirs(&name_path)? {
+                    let Ok(manifest) = ImageManifest::load(&tag_path) else {
+                        continue;
+                    };
+                    let artifact_dir =
+                        crate::image_store::artifact_dir(config, &tag_path, &manifest);
+                    let total_size: u64 = manifest
+                        .artifacts
+                        .values()
+                        .filter_map(|f| fs::metadata(artifact_dir.join(f)).ok())
+                        .map(|m| m.len())
+                        .sum();
+                    // A tag dir only points at its store digest; the image's
+                    // metadata lives in the store copy of the manifest.
+                    let metadata = ImageManifest::load(&artifact_dir)
+                        .map(|m| m.metadata)
+                        .unwrap_or_else(|_| manifest.metadata.clone());
+                    images.push(ImageInfo {
+                        name: manifest.name,
+                        tag: manifest.tag,
+                        registry: registry_name.clone(),
+                        org: manifest.org,
+                        size: format!("{:.2} MB", total_size as f64 / 1024.0 / 1024.0),
+                        created: crate::util::format_timestamp(manifest.created),
+                        os: crate::guest::GuestOs::of_metadata(&metadata)
+                            .as_str()
+                            .to_string(),
+                    });
                 }
             }
         }
     }
+    Ok(images)
+}
+
+/// List cached images
+pub async fn list(config: &Config, json: bool) -> Result<()> {
+    config.ensure_dirs()?;
+    let images = collect_images(config)?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&images)?);
@@ -1349,14 +1337,14 @@ pub async fn list(config: &Config, json: bool) -> Result<()> {
         info!("No images found");
     } else {
         println!(
-            "{:<20} {:<10} {:<15} {:<12} {:<20}",
-            "name", "tag", "registry", "size", "created"
+            "{:<20} {:<10} {:<15} {:<12} {:<20} {:<8}",
+            "name", "tag", "registry", "size", "created", "os"
         );
-        println!("{}", "-".repeat(85));
+        println!("{}", "-".repeat(94));
         for image in images {
             println!(
-                "{:<20} {:<10} {:<15} {:<12} {:<20}",
-                image.name, image.tag, image.registry, image.size, image.created
+                "{:<20} {:<10} {:<15} {:<12} {:<20} {:<8}",
+                image.name, image.tag, image.registry, image.size, image.created, image.os
             );
         }
     }
@@ -2558,6 +2546,45 @@ mod tests {
             fs::read(local.base_image().unwrap()).unwrap(),
             b"windows disk bytes"
         );
+    }
+
+    #[tokio::test]
+    async fn collected_images_report_their_guest_os() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let disk = tmp.path().join("win.raw");
+        fs::write(&disk, b"windows disk bytes").unwrap();
+        create_from_disk(
+            &config,
+            &disk,
+            crate::guest::GuestOs::Windows,
+            &local_ref("win"),
+            true,
+        )
+        .await
+        .unwrap();
+        pull_into_store(&config, &local_ref("ubuntu"), DIGEST_A, b"linux disk");
+
+        let mut images = collect_images(&config).unwrap();
+        images.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let summary: Vec<(&str, &str, &str)> = images
+            .iter()
+            .map(|i| (i.name.as_str(), i.org.as_str(), i.os.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("ubuntu", "example", "linux"),
+                ("win", "example", "windows")
+            ]
+        );
+    }
+
+    #[test]
+    fn no_images_dir_means_no_images() {
+        let tmp = TempDir::new().unwrap();
+        assert!(collect_images(&test_config(&tmp)).unwrap().is_empty());
     }
 
     #[tokio::test]
