@@ -19,6 +19,9 @@ pub struct RunOptions<'a> {
     pub no_start: bool,
     pub resources: crate::vm::VmResources,
     pub disk_format: crate::util::DiskFormat,
+    /// Windows only: auto-login as `cirun` with a fresh per-VM password,
+    /// for interactive-mode runners. Always cold-boots.
+    pub windows_autologon: bool,
 }
 
 /// Whether `run` should take the legacy cold-boot path instead of the
@@ -1575,6 +1578,10 @@ pub async fn create_from_vm(
             let file_name = path.file_name().unwrap().to_string_lossy();
 
             match file_name.as_ref() {
+                // A Windows VM's user-data is per VM (its key, and with
+                // --windows-autologon its password); never bake it in.
+                "user-data"
+                    if crate::guest::GuestOs::of_vm(&vm_dir) == crate::guest::GuestOs::Windows => {}
                 "user-data" | "meta-data" | "network-config" => {
                     let dest = image_dir.join(&*file_name);
                     fs::copy(&path, &dest)?;
@@ -1695,7 +1702,7 @@ async fn run_instant_core(
     // path entirely and boots fresh from the image. Slower, but the only
     // path that works for it.
     let os = crate::guest::GuestOs::of_metadata(&local.manifest.metadata);
-    if let Some(reason) = fast_path_blocker(config, os, &options.resources, options.disk_format) {
+    if let Some(reason) = fast_path_blocker(config, os, &options) {
         eprintln!("meda run: cold-booting because {reason}");
         let instance = match options.vm_name {
             Some(n) => n.to_string(),
@@ -1713,10 +1720,12 @@ async fn run_instant_core(
             vm_name: Some(&instance),
             registry: options.registry,
             org: options.org,
-            user_data_path: Some(user_data_path.to_str().unwrap()),
+            // Auto-login VMs get user-data with their own password.
+            user_data_path: (!options.windows_autologon).then(|| user_data_path.to_str().unwrap()),
             no_start: false,
             resources: options.resources.clone(),
             disk_format: options.disk_format,
+            windows_autologon: options.windows_autologon,
         };
         run_from_local(config, &image_ref, &local, inst_opts, true).await?;
         // Fresh-boot uses host-scoped tap networking, not the netns/veth
@@ -1748,6 +1757,7 @@ async fn run_instant_core(
             no_start: false,
             resources: options.resources.clone(),
             disk_format: options.disk_format,
+            windows_autologon: options.windows_autologon,
         };
         run_from_local(config, &image_ref, &local, tpl_opts, true).await?;
         wait_template_ssh(config, &template_name, os.ssh_ready_timeout()).await?;
@@ -1786,9 +1796,15 @@ async fn run_instant_core(
 pub fn fast_path_blocker(
     config: &Config,
     os: crate::guest::GuestOs,
-    resources: &crate::vm::VmResources,
-    disk_format: crate::util::DiskFormat,
+    options: &RunOptions<'_>,
 ) -> Option<String> {
+    let resources = &options.resources;
+    let disk_format = options.disk_format;
+    // Restored clones share the template's memory and registry, so they
+    // would all share one auto-login password.
+    if options.windows_autologon {
+        return Some("--windows-autologon needs a fresh password per VM".to_string());
+    }
     // VFIO passthrough devices cannot survive snapshot/restore: cloud-
     // hypervisor fails to re-register the device BARs on restore
     // ("bar 0 already used").
@@ -2063,6 +2079,18 @@ async fn run_from_local(
     // Bootstrap only the hypervisor binaries (we already have the image)
     vm::bootstrap_binaries_only(config).await?;
     let os = crate::guest::GuestOs::of_metadata(&manifest.metadata);
+    if options.windows_autologon {
+        if os != crate::guest::GuestOs::Windows {
+            return Err(Error::Other(
+                "--windows-autologon needs a Windows image".to_string(),
+            ));
+        }
+        if options.user_data_path.is_some() {
+            return Err(Error::Other(
+                "--windows-autologon writes its own user-data; drop --user-data".to_string(),
+            ));
+        }
+    }
     os.ensure_firmware(config).await?;
 
     // Create VM directory
@@ -2140,8 +2168,14 @@ async fn run_from_local(
         crate::util::write_string_to_file(&vm_dir.join("meta-data"), &meta_data)?;
     }
 
-    // User data - use provided or default
-    if let Some(path) = options.user_data_path {
+    // User data - auto-login (secret, owner-only), provided, or default
+    if options.windows_autologon {
+        let keypair = crate::ssh::ensure_ssh_keypair(config)?;
+        crate::util::write_private_file(
+            &vm_dir.join("user-data"),
+            &os.autologon_user_data(&keypair.public_key)?,
+        )?;
+    } else if let Some(path) = options.user_data_path {
         fs::copy(path, vm_dir.join("user-data"))?;
     } else if !vm_dir.join("user-data").exists() {
         let keypair = crate::ssh::ensure_ssh_keypair(config)?;
@@ -2177,6 +2211,12 @@ async fn run_from_local(
     if !json {
         info!("Creating cloud-init configuration");
     }
+    // The auto-login password is in the ISO: create it owner-only first,
+    // so genisoimage overwrites a 0600 file and it is never readable by
+    // other host users.
+    if options.windows_autologon {
+        crate::util::write_private_file(&ci_iso, "")?;
+    }
     crate::util::run_command_quietly(
         "genisoimage",
         &[
@@ -2189,6 +2229,10 @@ async fn run_from_local(
             ci_dir.to_str().unwrap(),
         ],
     )?;
+    if options.windows_autologon {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ci_iso, fs::Permissions::from_mode(0o600))?;
+    }
 
     // Windows guests are reachable only through their own netns, the
     // path `meda create` and restored clones use: the host reaches the
@@ -2328,11 +2372,43 @@ mod tests {
     use crate::guest::GuestOs;
     use crate::util::DiskFormat;
 
+    fn run_opts(
+        r: &crate::vm::VmResources,
+        disk_format: DiskFormat,
+        windows_autologon: bool,
+    ) -> RunOptions<'static> {
+        RunOptions {
+            vm_name: None,
+            registry: None,
+            org: None,
+            user_data_path: None,
+            no_start: false,
+            resources: r.clone(),
+            disk_format,
+            windows_autologon,
+        }
+    }
+
+    #[test]
+    fn autologon_vm_cold_boots_even_with_windows_snapshots_opted_in() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.windows_snapshot = true;
+        let r = resources(2, "4G", "40G");
+        let opts = run_opts(&r, DiskFormat::Qcow2, true);
+        let reason = fast_path_blocker(&config, GuestOs::Windows, &opts).unwrap();
+        assert!(reason.contains("password"), "{reason}");
+    }
+
     #[test]
     fn plain_qcow2_vm_takes_the_fast_path() {
         let tmp = TempDir::new().unwrap();
         let r = resources(2, "1024M", "10G");
-        let blocker = fast_path_blocker(&test_config(&tmp), GuestOs::Linux, &r, DiskFormat::Qcow2);
+        let blocker = fast_path_blocker(
+            &test_config(&tmp),
+            GuestOs::Linux,
+            &run_opts(&r, DiskFormat::Qcow2, false),
+        );
         assert_eq!(blocker, None);
     }
 
@@ -2340,8 +2416,12 @@ mod tests {
     fn raw_disk_vm_cold_boots_and_says_why() {
         let tmp = TempDir::new().unwrap();
         let r = resources(2, "1024M", "10G");
-        let reason =
-            fast_path_blocker(&test_config(&tmp), GuestOs::Linux, &r, DiskFormat::Raw).unwrap();
+        let reason = fast_path_blocker(
+            &test_config(&tmp),
+            GuestOs::Linux,
+            &run_opts(&r, DiskFormat::Raw, false),
+        )
+        .unwrap();
         assert!(reason.contains("raw"), "{reason}");
     }
 
@@ -2350,7 +2430,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut r = resources(2, "1024M", "10G");
         r.devices = vec!["/sys/bus/pci/devices/0000:01:00.0".to_string()];
-        let blocker = fast_path_blocker(&test_config(&tmp), GuestOs::Linux, &r, DiskFormat::Qcow2);
+        let blocker = fast_path_blocker(
+            &test_config(&tmp),
+            GuestOs::Linux,
+            &run_opts(&r, DiskFormat::Qcow2, false),
+        );
         assert!(blocker.is_some());
     }
 
@@ -2360,14 +2444,23 @@ mod tests {
         let mut config = test_config(&tmp);
         let r = resources(2, "4G", "40G");
         config.windows_snapshot = false;
-        let reason = fast_path_blocker(&config, GuestOs::Windows, &r, DiskFormat::Qcow2).unwrap();
+        let reason = fast_path_blocker(
+            &config,
+            GuestOs::Windows,
+            &run_opts(&r, DiskFormat::Qcow2, false),
+        )
+        .unwrap();
         assert!(
             reason.contains(crate::guest::WINDOWS_SNAPSHOT_ENV),
             "{reason}"
         );
 
         config.windows_snapshot = true;
-        let blocker = fast_path_blocker(&config, GuestOs::Windows, &r, DiskFormat::Qcow2);
+        let blocker = fast_path_blocker(
+            &config,
+            GuestOs::Windows,
+            &run_opts(&r, DiskFormat::Qcow2, false),
+        );
         assert_eq!(blocker, None);
     }
 

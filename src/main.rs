@@ -235,6 +235,7 @@ async fn run() -> Result<()> {
             device,
             cold,
             disk_format,
+            windows_autologon,
             ssh,
         } => {
             let resources = vm::VmResources::from_config_with_overrides(
@@ -252,6 +253,7 @@ async fn run() -> Result<()> {
                 no_start,
                 resources,
                 disk_format,
+                windows_autologon,
             };
             // `run_instant` allocates a timestamped VM name when
             // none is provided. With --ssh we need to know that

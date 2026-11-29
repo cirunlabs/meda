@@ -120,21 +120,54 @@ ssh_pwauth: true
             // https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement
             // runcmd runs under cmd.exe. SIDs instead of group names keep
             // the ACL right on localized Windows.
-            GuestOs::Windows => format!(
-                r#"#cloud-config
-users:
-  - name: cirun
-    groups: Administrators
-    ssh_authorized_keys:
-      - {public_key}
-write_files:
-  - path: C:\ProgramData\ssh\administrators_authorized_keys
-    content: "{public_key}\n"
-runcmd:
-  - 'icacls.exe C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant *S-1-5-32-544:F /grant *S-1-5-18:F'
-"#
-            ),
+            GuestOs::Windows => windows_user_data(public_key, None),
         }
+    }
+
+    /// user-data for `meda run --windows-autologon`: Windows auto-login as
+    /// `cirun` with a password made for this VM alone. Errors for Linux.
+    pub fn autologon_user_data(self, public_key: &str) -> Result<String> {
+        if self != GuestOs::Windows {
+            return Err(crate::error::Error::Other(
+                "--windows-autologon needs a Windows image".to_string(),
+            ));
+        }
+        Ok(Self::windows_autologon_user_data(
+            public_key,
+            &Self::autologon_password(),
+        ))
+    }
+
+    /// A fresh auto-login password for one Windows VM: 32 letters and
+    /// digits from the OS random source (about 190 bits), always with an
+    /// upper-case letter, a lower-case letter and a digit, as Windows'
+    /// default password complexity policy requires.
+    pub fn autologon_password() -> String {
+        use rand::distributions::{Alphanumeric, DistString};
+        loop {
+            let pw = Alphanumeric.sample_string(&mut rand::rngs::OsRng, 32);
+            let has = |f: fn(&char) -> bool| pw.chars().any(|c| f(&c));
+            if has(char::is_ascii_uppercase)
+                && has(char::is_ascii_lowercase)
+                && has(char::is_ascii_digit)
+            {
+                return pw;
+            }
+        }
+    }
+
+    /// Windows user-data for an interactive runner: the default
+    /// Windows user-data plus auto-login as `cirun` with `password`.
+    ///
+    /// Cloudbase-Init also runs user-data in sysprep's specialize pass,
+    /// before the first logon screen, so auto-login takes effect on the
+    /// VM's first boot. Winlogon's `DefaultPassword` holds the password in
+    /// plain text by design (Microsoft's documented auto-logon method). The
+    /// password reaches it through files that the script deletes, never
+    /// through a command line, so it is not in Cloudbase-Init's command
+    /// logs. `password` must be letters and digits only.
+    pub fn windows_autologon_user_data(public_key: &str, password: &str) -> String {
+        windows_user_data(public_key, Some(password))
     }
 
     /// network-config for the guest NIC with MAC `mac`: static
@@ -179,6 +212,47 @@ ethernets:
             GuestOs::Windows => "windows",
         }
     }
+}
+
+/// Windows cloud-config for Cloudbase-Init: `cirun` in Administrators with
+/// `public_key`, and auto-login with `autologon` as its password if given
+/// (see [`GuestOs::windows_autologon_user_data`]).
+fn windows_user_data(public_key: &str, autologon: Option<&str>) -> String {
+    let (passwd, autologon_files, autologon_cmd) = match autologon {
+        None => (String::new(), String::new(), ""),
+        Some(pw) => (
+            format!("    passwd: {pw}\n"),
+            format!(
+                r#"  - path: C:\Windows\Temp\meda-autologon.txt
+    content: "{pw}"
+  - path: C:\Windows\Temp\meda-autologon.ps1
+    content: |
+      $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+      $pw = (Get-Content -Raw C:\Windows\Temp\meda-autologon.txt).Trim()
+      Set-ItemProperty $winlogon AutoAdminLogon '1'
+      Set-ItemProperty $winlogon DefaultUserName 'cirun'
+      Set-ItemProperty $winlogon DefaultDomainName '.'
+      Set-ItemProperty $winlogon DefaultPassword $pw
+      Remove-Item -Force C:\Windows\Temp\meda-autologon.txt, C:\Windows\Temp\meda-autologon.ps1
+"#
+            ),
+            "  - 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\Windows\\Temp\\meda-autologon.ps1'\n",
+        ),
+    };
+    format!(
+        r#"#cloud-config
+users:
+  - name: cirun
+    groups: Administrators
+{passwd}    ssh_authorized_keys:
+      - {public_key}
+write_files:
+  - path: C:\ProgramData\ssh\administrators_authorized_keys
+    content: "{public_key}\n"
+{autologon_files}runcmd:
+  - 'icacls.exe C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant *S-1-5-32-544:F /grant *S-1-5-18:F'
+{autologon_cmd}"#
+    )
 }
 
 #[cfg(test)]
@@ -323,6 +397,77 @@ mod tests {
         assert!(ud.contains("/inheritance:r"), "{ud}");
         assert!(ud.contains("*S-1-5-32-544:F"), "{ud}");
         assert!(ud.contains("*S-1-5-18:F"), "{ud}");
+    }
+
+    const PW: &str = "Kq3examplePassw0rdOnlyForTests9z";
+
+    #[test]
+    fn autologon_user_data_gives_cirun_the_password_and_keeps_the_key() {
+        let ud = GuestOs::windows_autologon_user_data(KEY, PW);
+        assert!(ud.starts_with("#cloud-config\n"), "{ud}");
+        assert!(
+            ud.contains(&format!(
+                "  - name: cirun\n    groups: Administrators\n    passwd: {PW}\n"
+            )),
+            "{ud}"
+        );
+        assert!(ud.contains("administrators_authorized_keys"), "{ud}");
+    }
+
+    #[test]
+    fn autologon_user_data_sets_winlogon_from_files_it_then_deletes() {
+        let ud = GuestOs::windows_autologon_user_data(KEY, PW);
+        assert!(
+            ud.contains(&format!(
+                "  - path: C:\\Windows\\Temp\\meda-autologon.txt\n    content: \"{PW}\"\n"
+            )),
+            "{ud}"
+        );
+        for line in [
+            "Set-ItemProperty $winlogon AutoAdminLogon '1'",
+            "Set-ItemProperty $winlogon DefaultUserName 'cirun'",
+            "Set-ItemProperty $winlogon DefaultPassword $pw",
+            "Remove-Item -Force C:\\Windows\\Temp\\meda-autologon.txt, C:\\Windows\\Temp\\meda-autologon.ps1",
+        ] {
+            assert!(ud.contains(line), "{line} missing in {ud}");
+        }
+        assert!(
+            ud.contains("  - 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\\Windows\\Temp\\meda-autologon.ps1'\n"),
+            "{ud}"
+        );
+    }
+
+    #[test]
+    fn autologon_passwords_are_long_complex_and_fresh_each_time() {
+        let a = GuestOs::autologon_password();
+        let b = GuestOs::autologon_password();
+        assert_ne!(a, b);
+        for pw in [&a, &b] {
+            assert_eq!(pw.len(), 32);
+            assert!(pw.chars().all(|c| c.is_ascii_alphanumeric()), "{pw}");
+            assert!(pw.chars().any(|c| c.is_ascii_uppercase()), "{pw}");
+            assert!(pw.chars().any(|c| c.is_ascii_lowercase()), "{pw}");
+            assert!(pw.chars().any(|c| c.is_ascii_digit()), "{pw}");
+        }
+    }
+
+    #[test]
+    fn autologon_is_windows_only_and_uses_a_fresh_password() {
+        assert!(GuestOs::Linux.autologon_user_data(KEY).is_err());
+        let a = GuestOs::Windows.autologon_user_data(KEY).unwrap();
+        let b = GuestOs::Windows.autologon_user_data(KEY).unwrap();
+        assert!(
+            a.contains("Set-ItemProperty $winlogon AutoAdminLogon '1'"),
+            "{a}"
+        );
+        assert_ne!(a, b, "two VMs must not share a password");
+    }
+
+    #[test]
+    fn autologon_password_never_appears_in_a_command_line() {
+        let ud = GuestOs::windows_autologon_user_data(KEY, PW);
+        let runcmd = &ud[ud.find("runcmd:").unwrap()..];
+        assert!(!runcmd.contains(PW), "{runcmd}");
     }
 
     #[test]

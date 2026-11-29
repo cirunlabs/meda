@@ -281,6 +281,23 @@ pub fn write_string_to_file(path: &Path, content: &str) -> Result<()> {
     fs::write(path, content).map_err(Error::Io)
 }
 
+/// Write `content` to `path` readable and writable by the owner only
+/// (mode 0600), for files holding a secret such as a VM's password.
+pub fn write_private_file(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` applies only when the file is created; narrow an existing one.
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(content.as_bytes())?;
+    Ok(())
+}
+
 /// Build the cloud-hypervisor `--memory` value for a VM.
 ///
 /// VFIO device passthrough requires the guest RAM to be shared (mmap
@@ -639,6 +656,21 @@ mod tests {
             flags,
             "--disk path=/vms/a/rootfs.raw,image_type=raw path=\"/vms/a/ci.iso\",image_type=raw"
         );
+    }
+
+    #[test]
+    fn private_files_are_owner_only_even_when_replacing_a_public_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("user-data");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private_file(&path, "secret").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "secret");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

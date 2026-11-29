@@ -237,6 +237,12 @@ pub enum Commands {
         #[arg(long, value_enum, default_value_t = crate::util::DiskFormat::Qcow2)]
         disk_format: crate::util::DiskFormat,
 
+        /// Windows only: log `cirun` in automatically at boot, with a
+        /// fresh random password for this VM, for runners that need an
+        /// interactive desktop session. Always cold-boots.
+        #[arg(long)]
+        windows_autologon: bool,
+
         /// After the VM is ready, exec into it with ssh. The VM
         /// keeps running after you exit the shell; clean it up
         /// with `meda delete <vm_name>`.
