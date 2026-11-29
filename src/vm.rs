@@ -341,8 +341,7 @@ sudo bash -c '
     --api-socket path={vmdir}/api.sock \
     --console off \
     --serial tty \
-    --kernel "{fw}" \
-    --cpus {cpus} \
+    {boot} \
     --memory {mem} \
     {disk} \
     --net tap={tap},mac={mac} \
@@ -367,8 +366,11 @@ sudo chmod 0666 "{vmdir}/api.sock" 2>/dev/null || true
         disk = crate::util::disk_flags(&vm_dir),
         netns = netns_spec.netns,
         ch = config.ch_bin.display(),
-        fw = config.fw_bin.display(),
-        cpus = crate::util::cpus_flag_value(resources.cpus, !resources.devices.is_empty()),
+        boot = crate::guest::GuestOs::Linux.boot_flags(
+            config,
+            resources.cpus,
+            !resources.devices.is_empty()
+        ),
         mem = crate::util::memory_flag_value(&resources.memory, !resources.devices.is_empty()),
         tap = tap_name,
         mac = mac,

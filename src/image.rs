@@ -2026,6 +2026,8 @@ async fn run_from_local(
 
     // Bootstrap only the hypervisor binaries (we already have the image)
     vm::bootstrap_binaries_only(config).await?;
+    let os = crate::guest::GuestOs::of_metadata(&manifest.metadata);
+    os.ensure_firmware(config).await?;
 
     // Create VM directory
     fs::create_dir_all(&vm_dir)?;
@@ -2048,7 +2050,6 @@ async fn run_from_local(
     };
     crate::util::create_qcow2_overlay(&source_image, &vm_rootfs, overlay_size)?;
     crate::image_store::record_vm_image(&vm_dir, local)?;
-    let os = crate::guest::GuestOs::of_metadata(&manifest.metadata);
     os.record(&vm_dir)?;
 
     // Copy user-data from image if it exists, but generate fresh meta-data and network-config
@@ -2183,8 +2184,7 @@ cd "{}"
   --api-socket path={}/api.sock \
   --console off \
   --serial tty \
-  --kernel "{}" \
-  --cpus {} \
+  {} \
   --memory {} \
   {} \
   --net tap={},mac={} \
@@ -2202,8 +2202,8 @@ fi
         vm_dir.display(),
         config.ch_bin.display(),
         vm_dir.display(),
-        config.fw_bin.display(),
-        crate::util::cpus_flag_value(
+        os.boot_flags(
+            config,
             options.resources.cpus,
             !options.resources.devices.is_empty(),
         ),

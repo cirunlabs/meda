@@ -6,6 +6,7 @@
 //! meda has always written) means a Linux guest, so images and VMs made
 //! before this field existed behave exactly as they did.
 
+use crate::config::Config;
 use crate::error::Result;
 use std::collections::HashMap;
 use std::path::Path;
@@ -44,6 +45,33 @@ impl GuestOs {
     /// Record this OS in a VM dir.
     pub fn record(self, vm_dir: &Path) -> Result<()> {
         std::fs::write(vm_dir.join(OS_KEY), self.as_str())?;
+        Ok(())
+    }
+
+    /// cloud-hypervisor flags that load the guest's firmware and size its
+    /// vCPUs. The one place these differ by guest OS; every start script
+    /// builder uses it.
+    pub fn boot_flags(self, config: &Config, cpus: u8, has_devices: bool) -> String {
+        let cpus = crate::util::cpus_flag_value(cpus, has_devices);
+        match self {
+            GuestOs::Linux => format!("--kernel \"{}\" --cpus {cpus}", config.fw_bin.display()),
+            // Cloud Hypervisor's Windows guide: UEFI only (CLOUDHV.fd) and
+            // `kvm_hyperv=on` is always required.
+            // https://github.com/cloud-hypervisor/cloud-hypervisor/blob/6406c0d107352a56a5a0ec91df8798ca671b79ce/docs/windows.md#L120-L136
+            GuestOs::Windows => format!(
+                "--firmware \"{}\" --cpus {cpus},kvm_hyperv=on",
+                config.uefi_fw_bin.display()
+            ),
+        }
+    }
+
+    /// Download the firmware this guest OS needs beyond what bootstrap
+    /// installs for every VM.
+    pub async fn ensure_firmware(self, config: &Config) -> Result<()> {
+        if self == GuestOs::Windows {
+            let pin = &crate::config::UEFI_FIRMWARE;
+            crate::util::ensure_pinned_binary(pin.url, pin.sha256, &config.uefi_fw_bin).await?;
+        }
         Ok(())
     }
 
@@ -90,6 +118,56 @@ mod tests {
             GuestOs::of_metadata(&metadata(&[("os", "Windows")])),
             GuestOs::Windows
         );
+    }
+
+    fn config_in(tmp: &TempDir) -> Config {
+        let mut config = Config::new().unwrap();
+        config.asset_dir = tmp.path().join("assets");
+        config.fw_bin = config.asset_dir.join("hypervisor-fw");
+        config.uefi_fw_bin = config.asset_dir.join("CLOUDHV.fd");
+        config
+    }
+
+    #[test]
+    fn linux_boots_hypervisor_fw_as_kernel() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_in(&tmp);
+        let flags = GuestOs::Linux.boot_flags(&config, 2, false);
+        assert_eq!(
+            flags,
+            format!("--kernel \"{}\" --cpus boot=2", config.fw_bin.display())
+        );
+    }
+
+    #[test]
+    fn windows_boots_uefi_firmware_with_hyperv_enlightenments() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_in(&tmp);
+        let flags = GuestOs::Windows.boot_flags(&config, 4, false);
+        assert_eq!(
+            flags,
+            format!(
+                "--firmware \"{}\" --cpus boot=4,kvm_hyperv=on",
+                config.uefi_fw_bin.display()
+            )
+        );
+    }
+
+    #[test]
+    fn windows_with_devices_keeps_the_phys_bits_cap() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_in(&tmp);
+        let flags = GuestOs::Windows.boot_flags(&config, 4, true);
+        assert!(flags.contains("--cpus boot=4,max_phys_bits="), "{flags}");
+        assert!(flags.ends_with(",kvm_hyperv=on"), "{flags}");
+    }
+
+    #[tokio::test]
+    async fn linux_guest_does_not_fetch_uefi_firmware() {
+        let tmp = TempDir::new().unwrap();
+        let config = config_in(&tmp);
+        GuestOs::Linux.ensure_firmware(&config).await.unwrap();
+        assert!(!config.uefi_fw_bin.exists());
     }
 
     #[test]
