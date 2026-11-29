@@ -1944,7 +1944,9 @@ async fn wait_template_ssh(
     use std::net::{SocketAddr, TcpStream};
     use std::time::{Duration, Instant};
 
-    let ip = vm::get_vm_ip(config, vm_name)?;
+    // The routable IP: the netns veth IP for a VM in its own netns (whose
+    // guest subnet exists only inside that netns), else the guest IP.
+    let ip = vm::get_routable_ip(config, vm_name)?;
     let addr: SocketAddr = format!("{ip}:22")
         .parse()
         .map_err(|e| Error::Other(format!("bad template IP {ip}: {e}")))?;
