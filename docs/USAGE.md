@@ -287,9 +287,10 @@ unattended; its helper files in `scripts/windows/` are a working example.
    the File and Printer Sharing firewall rules. meda forwards every port
    of the VM's netns IP to the guest, so sshd should be the only service
    listening.
-4. **SAC on the serial console**: `bcdedit /emssettings EMSPORT:1
-   EMSBAUDRATE:115200`, `bcdedit /ems on`, `bcdedit /bootems on`. The
-   serial output lands in the VM dir's `ch.log`.
+4. **Boot progress on the serial console** (it lands in the VM dir's
+   `ch.log`): Cloudbase-Init's first-boot pass logs to COM1, and a
+   startup task reports each boot state until sshd is ready. EMS/SAC is
+   left off because it would hold COM1.
 5. **Cloudbase-Init** (1.1.9 or newer) with
    `metadata_services=cloudbaseinit.metadata.services.nocloudservice.NoCloudConfigDriveService`
    in both `cloudbase-init.conf` and `cloudbase-init-unattend.conf`, and
