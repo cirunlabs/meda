@@ -2188,18 +2188,45 @@ async fn run_from_local(
         ],
     )?;
 
-    // Setup networking
-    if !json {
-        info!("🌐 Setting up host networking");
-    }
-    crate::network::setup_networking(config, vm_name, &tap_name, &subnet).await?;
+    // Windows guests are reachable only through their own netns, the
+    // path `meda create` and restored clones use: the host reaches the
+    // guest at the veth's netns-side IP and nothing is added to the
+    // host's own firewall beyond per-veth FORWARD rules. Linux keeps the
+    // host-scoped tap this cold path has always used.
+    let start_script = if os == crate::guest::GuestOs::Windows {
+        if !json {
+            info!("🌐 Setting up VM network namespace");
+        }
+        let netns_spec = crate::netns::NetnsSpec::for_vm(vm_name);
+        netns_spec.save(&vm_dir)?;
+        crate::netns::create(&netns_spec, &subnet, &tap_name)?;
+        let has_devices = !options.resources.devices.is_empty();
+        vm::netns_start_script(
+            config,
+            &vm_dir,
+            &netns_spec.netns,
+            &vm::ChArgs {
+                boot: os.boot_flags(config, options.resources.cpus, has_devices),
+                memory: crate::util::memory_flag_value(&options.resources.memory, has_devices),
+                disk: options.disk_format.disk_flags(&vm_dir),
+                tap: tap_name.clone(),
+                mac: mac.clone(),
+                devices: crate::util::device_flags(&options.resources.devices),
+            },
+        )
+    } else {
+        // Setup networking
+        if !json {
+            info!("🌐 Setting up host networking");
+        }
+        crate::network::setup_networking(config, vm_name, &tap_name, &subnet).await?;
 
-    // Build device passthrough flags
-    let device_section = crate::util::device_flags(&options.resources.devices);
+        // Build device passthrough flags
+        let device_section = crate::util::device_flags(&options.resources.devices);
 
-    // Create start script
-    let start_script = format!(
-        r#"#!/bin/bash
+        // Create start script
+        format!(
+            r#"#!/bin/bash
 cd "{}"
 {} \
   --api-socket path={}/api.sock \
@@ -2220,27 +2247,28 @@ if ! ps -p $(cat "{}/pid" 2>/dev/null) &>/dev/null; then
   exit 1
 fi
 "#,
-        vm_dir.display(),
-        config.ch_bin.display(),
-        vm_dir.display(),
-        os.boot_flags(
-            config,
-            options.resources.cpus,
-            !options.resources.devices.is_empty(),
-        ),
-        crate::util::memory_flag_value(
-            &options.resources.memory,
-            !options.resources.devices.is_empty(),
-        ),
-        options.disk_format.disk_flags(&vm_dir),
-        tap_name,
-        mac,
-        device_section,
-        vm_dir.display(),
-        vm_dir.display(),
-        vm_dir.display(),
-        vm_dir.display()
-    );
+            vm_dir.display(),
+            config.ch_bin.display(),
+            vm_dir.display(),
+            os.boot_flags(
+                config,
+                options.resources.cpus,
+                !options.resources.devices.is_empty(),
+            ),
+            crate::util::memory_flag_value(
+                &options.resources.memory,
+                !options.resources.devices.is_empty(),
+            ),
+            options.disk_format.disk_flags(&vm_dir),
+            tap_name,
+            mac,
+            device_section,
+            vm_dir.display(),
+            vm_dir.display(),
+            vm_dir.display(),
+            vm_dir.display()
+        )
+    };
 
     let start_script_path = vm_dir.join("start.sh");
     crate::util::write_string_to_file(&start_script_path, &start_script)?;

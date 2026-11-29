@@ -307,18 +307,76 @@ pub async fn create(
     netns_spec.save(&vm_dir)?;
     crate::netns::create(&netns_spec, &subnet, &tap_name)?;
 
-    // Build device passthrough flags
-    let device_section = crate::util::device_flags(&resources.devices);
+    let start_script = netns_start_script(
+        config,
+        &vm_dir,
+        &netns_spec.netns,
+        &ChArgs {
+            boot: crate::guest::GuestOs::Linux.boot_flags(
+                config,
+                resources.cpus,
+                !resources.devices.is_empty(),
+            ),
+            memory: crate::util::memory_flag_value(
+                &resources.memory,
+                !resources.devices.is_empty(),
+            ),
+            disk: crate::util::DiskFormat::Qcow2.disk_flags(&vm_dir),
+            tap: tap_name.clone(),
+            mac: mac.clone(),
+            devices: crate::util::device_flags(&resources.devices),
+        },
+    );
 
-    // Start script. CH runs inside this VM's dedicated netns so the
-    // tap device, iptables rules, and (via the veth pair) the guest
-    // itself live in their own isolated network world. `sudo` on
-    // `ip netns exec` is required because entering a netns needs
-    // CAP_SYS_ADMIN. The child CH process therefore runs as root —
-    // same as with kernel-tap networking before — and tracks its
-    // own pid inside the sudo'd bash so `meda stop`/`delete` can
-    // still signal it directly.
-    let start_script = format!(
+    let start_script_path = vm_dir.join("start.sh");
+    write_string_to_file(&start_script_path, &start_script)?;
+
+    // Make start script executable
+    let mut perms = fs::metadata(&start_script_path)?.permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&start_script_path, perms)?;
+
+    let message = format!("Successfully created VM: {}", name);
+    if json {
+        let result = VmResult {
+            success: true,
+            message,
+        };
+        println!("{}", serde_json::to_string_pretty(&result)?);
+    } else {
+        info!("{}", message);
+    }
+
+    Ok(())
+}
+
+/// The VM-specific cloud-hypervisor flags of a start script.
+pub struct ChArgs {
+    /// From [`crate::guest::GuestOs::boot_flags`].
+    pub boot: String,
+    /// `--memory` value.
+    pub memory: String,
+    /// From [`crate::util::DiskFormat::disk_flags`].
+    pub disk: String,
+    pub tap: String,
+    pub mac: String,
+    /// From [`crate::util::device_flags`].
+    pub devices: String,
+}
+
+/// Start script that runs cloud-hypervisor inside the VM's netns `netns`,
+/// so the tap device, iptables rules, and (via the veth pair) the guest
+/// itself live in their own isolated network world. `sudo` on `ip netns
+/// exec` is required because entering a netns needs CAP_SYS_ADMIN. The
+/// child CH process therefore runs as root and tracks its own pid inside
+/// the sudo'd bash so `meda stop`/`delete` can still signal it directly.
+pub fn netns_start_script(
+    config: &Config,
+    vm_dir: &std::path::Path,
+    netns: &str,
+    args: &ChArgs,
+) -> String {
+    format!(
         r#"#!/bin/bash
 cd "{vmdir}"
 sudo bash -c '
@@ -348,40 +406,14 @@ fi
 sudo chmod 0666 "{vmdir}/api.sock" 2>/dev/null || true
 "#,
         vmdir = vm_dir.display(),
-        disk = crate::util::DiskFormat::Qcow2.disk_flags(&vm_dir),
-        netns = netns_spec.netns,
         ch = config.ch_bin.display(),
-        boot = crate::guest::GuestOs::Linux.boot_flags(
-            config,
-            resources.cpus,
-            !resources.devices.is_empty()
-        ),
-        mem = crate::util::memory_flag_value(&resources.memory, !resources.devices.is_empty()),
-        tap = tap_name,
-        mac = mac,
-        devsec = device_section,
-    );
-
-    let start_script_path = vm_dir.join("start.sh");
-    write_string_to_file(&start_script_path, &start_script)?;
-
-    // Make start script executable
-    let mut perms = fs::metadata(&start_script_path)?.permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&start_script_path, perms)?;
-
-    let message = format!("Successfully created VM: {}", name);
-    if json {
-        let result = VmResult {
-            success: true,
-            message,
-        };
-        println!("{}", serde_json::to_string_pretty(&result)?);
-    } else {
-        info!("{}", message);
-    }
-
-    Ok(())
+        boot = args.boot,
+        mem = args.memory,
+        disk = args.disk,
+        tap = args.tap,
+        mac = args.mac,
+        devsec = args.devices,
+    )
 }
 
 pub async fn list(config: &Config, json: bool) -> Result<()> {
@@ -1136,6 +1168,35 @@ mod tests {
         env::remove_var("MEDA_ASSET_DIR");
         env::remove_var("MEDA_VM_DIR");
         (config, temp_dir)
+    }
+
+    #[test]
+    fn netns_start_script_runs_ch_inside_the_netns_with_the_given_flags() {
+        let (config, _tmp) = setup_test_config();
+        let vm_dir = config.vm_dir("win");
+        let script = netns_start_script(
+            &config,
+            &vm_dir,
+            "meda-abc123",
+            &ChArgs {
+                boot: crate::guest::GuestOs::Windows.boot_flags(&config, 2, false),
+                memory: "size=4G".to_string(),
+                disk: crate::util::DiskFormat::Raw.disk_flags(&vm_dir),
+                tap: "tap-1".to_string(),
+                mac: "52:54:00:aa:bb:cc".to_string(),
+                devices: String::new(),
+            },
+        );
+        let launch = format!("ip netns exec meda-abc123 {} \\", config.ch_bin.display());
+        assert!(script.contains(&launch), "{script}");
+        assert!(script.contains("--firmware "), "{script}");
+        assert!(script.contains("kvm_hyperv=on"), "{script}");
+        assert!(script.contains("rootfs.raw,image_type=raw"), "{script}");
+        assert!(
+            script.contains("--net tap=tap-1,mac=52:54:00:aa:bb:cc"),
+            "{script}"
+        );
+        assert!(!script.contains("--kernel"), "{script}");
     }
 
     #[test]
