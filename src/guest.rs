@@ -233,6 +233,10 @@ ethernets:
     }
 }
 
+/// runcmd also deletes Winlogon's AutoLogonCount: the image install can
+/// leave it at 0, and then Winlogon ignores AutoAdminLogon, which
+/// interactive runners set at provision time (seen on a real host). cmd
+/// runs on past a failing line, so a missing value is harmless.
 /// The sshd firewall rule ships for the Private profile only, and a meda
 /// VM's NIC is on an unidentified (Public) network, so runcmd opens it for
 /// every profile (as observed on Windows Server 2025 under
@@ -276,6 +280,7 @@ write_files:
 {autologon_files}runcmd:
   - 'icacls.exe C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant *S-1-5-32-544:F /grant *S-1-5-18:F'
   - 'netsh.exe advfirewall firewall set rule name="OpenSSH SSH Server (sshd)" new profile=any'
+  - 'reg.exe delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoLogonCount /f'
 {autologon_cmd}"#
     )
 }
@@ -525,6 +530,20 @@ mod tests {
     #[test]
     fn windows_user_data_opens_sshd_on_every_network_profile() {
         let line = "  - 'netsh.exe advfirewall firewall set rule name=\"OpenSSH SSH Server (sshd)\" new profile=any'\n";
+        for ud in [
+            GuestOs::Windows.default_user_data(KEY),
+            GuestOs::windows_autologon_user_data(KEY, PW),
+        ] {
+            let runcmd = &ud[ud.find("runcmd:").unwrap()..];
+            assert!(runcmd.contains(line), "{ud}");
+        }
+    }
+
+    #[test]
+    fn windows_user_data_clears_a_leftover_autologon_count() {
+        // AutoLogonCount=0 left by the image install makes Winlogon ignore
+        // AutoAdminLogon, which interactive runners set at provision time.
+        let line = "  - 'reg.exe delete \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v AutoLogonCount /f'\n";
         for ud in [
             GuestOs::Windows.default_user_data(KEY),
             GuestOs::windows_autologon_user_data(KEY, PW),
