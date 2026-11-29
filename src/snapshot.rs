@@ -100,8 +100,9 @@ pub async fn snapshot(config: &Config, name: &str, json: bool) -> Result<()> {
 /// previously via `meda snapshot`) and must NOT currently be running.
 /// Starts cloud-hypervisor with `--restore` inside the VM's per-VM
 /// netns, waits for the api socket, and fires `ch-remote resume`
-/// asynchronously. Returns ~120 ms later — sshd-ready follows in
-/// 1-3 s once CH finishes paging in the snapshot's memory.
+/// asynchronously, then sets the guest's wall clock to the host's (see
+/// [`crate::guest_clock`]) as soon as its sshd answers, 1-3 s later once
+/// CH finishes paging in the snapshot's memory.
 pub async fn restore(config: &Config, name: &str, json: bool) -> Result<()> {
     let vm_dir = config.vm_dir(name);
     if !vm_dir.exists() {
@@ -240,6 +241,11 @@ pub async fn restore(config: &Config, name: &str, json: bool) -> Result<()> {
         (t_resume - t_chmod).as_millis(),
         t_resume.as_millis()
     );
+
+    // The guest wakes up with the clock it had when the snapshot was
+    // taken; nothing may use the VM before that is corrected.
+    crate::guest_clock::step(config, &netns_spec.netns_ip)?;
+    info!("guest clock set after {}ms", _t0.elapsed().as_millis());
 
     if json {
         let out = serde_json::json!({
