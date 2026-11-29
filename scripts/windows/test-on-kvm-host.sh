@@ -2,7 +2,16 @@
 # Windows guest test for meda, safe to run on a host that also runs a live
 # meda install. Run as root from a checkout of this repo:
 #
-#   sudo scripts/windows/test-on-kvm-host.sh [--remove-downloads] [--keep-image]
+#   sudo scripts/windows/test-on-kvm-host.sh [--remove-downloads]
+#
+# Resume and partial runs:
+#   RESUME=1   continue the image build from its last checkpoint
+#              (installed, configured, sealed) instead of starting over;
+#              each later stage uses the current scripts in this checkout.
+#   PHASES=... comma list of build,qcow2,raw,autologon,snapshot (default
+#              all). Boot phases import the built image first unless that
+#              exact disk is already imported. Example, boots only:
+#              RESUME=1 PHASES=qcow2,snapshot
 #
 # It builds a Windows Server 2025 Evaluation image (QEMU + OVMF, unattended,
 # virtio-win drivers, OpenSSH Server, SAC/EMS, Cloudbase-Init), imports it
@@ -59,16 +68,15 @@ set -euo pipefail
 PHASE=outer
 if [[ ${1:-} == --inner ]]; then PHASE=inner; shift; fi
 REMOVE_DOWNLOADS=${REMOVE_DOWNLOADS:-false}
-KEEP_IMAGE=${KEEP_IMAGE:-false}
+
 for arg in "$@"; do
     case "$arg" in
         --remove-downloads) REMOVE_DOWNLOADS=true ;;
-        --keep-image) KEEP_IMAGE=true ;;
-        -h | --help) sed -n '2,44p' "$0"; exit 0 ;;
+        -h | --help) sed -n '2,64p' "$0"; exit 0 ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
-export REMOVE_DOWNLOADS KEEP_IMAGE
+export REMOVE_DOWNLOADS
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
@@ -81,6 +89,8 @@ export BOOT_STALL=${BOOT_STALL:-120}
 export INSTALL_BUDGET=${INSTALL_BUDGET:-3600}
 export SETUP_BUDGET=${SETUP_BUDGET:-1800}
 export SSH_TIMEOUT=${SSH_TIMEOUT:-900}
+export RESUME=${RESUME:-0}
+export PHASES=${PHASES:-build,qcow2,raw,autologon,snapshot}
 
 # --- Pinned downloads -------------------------------------------------------
 # Neither Microsoft nor virtio-win publishes a sha256 for these ISOs; the
@@ -169,8 +179,9 @@ outer_cleanup() {
         leaks=1
     fi
     if ((leaks == 0)); then
-        rm -rf --one-file-system -- "$WORK/meda" "$MEDA_HOME"
-        [[ "$KEEP_IMAGE" == true ]] || rm -rf --one-file-system -- "$BUILD"
+        # VMs go; the build checkpoints, the imported image and meda's
+        # binaries stay so the next run can resume (RESUME=1, PHASES=...).
+        rm -rf --one-file-system -- "$MEDA_VM_DIR"
         [[ "$REMOVE_DOWNLOADS" == false ]] || rm -rf --one-file-system -- "$DL"
     else
         log "cleanup: leaks found, keeping $WORK for inspection"
@@ -258,10 +269,20 @@ outer_main() {
     log "building meda (release) in $REPO"
     (cd "$REPO" && CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-8} cargo build --release --quiet)
     mkdir -p "$DL" "$BUILD" "$MEDA_ASSET_DIR" "$MEDA_VM_DIR" "$MEDA_HOME"
-    if [[ ! -f "$DISK.done" ]]; then
-        fetch "$WIN_ISO_URL" "$WIN_ISO_SHA256" "$DL/windows-server-2025-eval.iso"
-        fetch "$VIRTIO_URL" "$VIRTIO_SHA256" "$DL/virtio-win.iso"
-        fetch "$CBI_URL" "$CBI_SHA256" "$DL/CloudbaseInitSetup_x64.msi"
+    # Only what the remaining build stages need (hashing a 6 GB ISO costs
+    # seconds on every run).
+    if has_phase build; then
+        local fresh=true
+        [[ "$RESUME" != 1 ]] || fresh=false
+        if $fresh || ! checkpoint_reached installed; then
+            fetch "$WIN_ISO_URL" "$WIN_ISO_SHA256" "$DL/windows-server-2025-eval.iso"
+        fi
+        if $fresh || ! checkpoint_reached configured; then
+            fetch "$VIRTIO_URL" "$VIRTIO_SHA256" "$DL/virtio-win.iso"
+        fi
+        if $fresh || ! checkpoint_reached sealed; then
+            fetch "$CBI_URL" "$CBI_SHA256" "$DL/CloudbaseInitSetup_x64.msi"
+        fi
     fi
     seed_meda_assets
 
@@ -348,13 +369,14 @@ install_failed() { # reason
     if python3 -I "$HERE/qmp.py" "$BUILD/qmp.sock" screendump "$ev/install-failure.ppm" 2>/dev/null; then
         python3 -I "$HERE/qmp.py" - topng "$ev/install-failure.ppm" "$ev/install-failure.png" && rm -f "$ev/install-failure.ppm"
     fi
-    cp "$BUILD/install-serial.log" "$ev/install-serial.log" 2>/dev/null || true
+    cp "${STAGE_SERIAL:-/dev/null}" "$ev/install-serial.log" 2>/dev/null || true
     log "INSTALL FAILED: $reason"
     log "last serial lines:"
-    tail -n 30 "$BUILD/install-serial.log" 2>/dev/null | tr -d '\r' | sed 's/^/    /'
+    tail -n 30 "${STAGE_SERIAL:-/dev/null}" 2>/dev/null | tr -d '\r' | sed 's/^/    /'
     result "- Image build: FAIL after $((SECONDS - ${INSTALL_T0:-$SECONDS}))s: $reason"
     [[ ! -f "$ev/install-failure.png" ]] || result "  - screenshot: $ev/install-failure.png"
     result "  - serial log: $ev/install-serial.log"
+    result "  - resume from the last checkpoint ($(cat "$CHECKPOINT_FILE" 2>/dev/null || echo none)): RESUME=1"
     exit 1
 }
 
@@ -397,83 +419,111 @@ watch_boot() { # name host budget [restored]
     return 1
 }
 
-build_image() {
-    if [[ -f "$DISK.done" ]]; then log "reusing built image $DISK"; return; fi
-    local ovmf_code ovmf_vars f
-    for f in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do [[ -f $f ]] && { ovmf_code=$f; break; }; done
-    for f in /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do [[ -f $f ]] && { ovmf_vars=$f; break; }; done
+# --- Image build, in checkpointed stages -----------------------------------
+# Each stage boots QEMU with a fresh config CD (stage.txt + the current
+# meda-setup.ps1) and ends with the guest shutting down after a serial
+# marker. The disk of a finished stage is never written again: the next
+# stage runs on a qcow2 overlay on top of it, so RESUME=1 restarts the
+# first unfinished stage from the last good checkpoint in seconds.
+#   installed   stage-installed.raw     Windows Setup + first logon
+#   configured  stage-configured.qcow2  drivers, sshd, settings, Cloudbase-Init
+#   sealed      stage-sealed.qcow2      sysprep generalize
+#   done        windows.raw             flattened, what meda imports
+CHECKPOINT_FILE="$BUILD/checkpoint"
+STAGES=(installed configured sealed done)
 
-    local cfg="$BUILD/config"
+checkpoint_reached() { # name
+    local have want i
+    have=$(cat "$CHECKPOINT_FILE" 2>/dev/null || echo none)
+    for i in "${!STAGES[@]}"; do
+        [[ ${STAGES[$i]} == "$have" ]] && have=$i
+        [[ ${STAGES[$i]} == "$1" ]] && want=$i
+    done
+    [[ "$have" =~ ^[0-9]+$ ]] && ((have >= want))
+}
+
+# Build the config CD for one stage: the latest guest scripts, stage.txt,
+# and (for the first stage only) the Windows Setup answer file.
+make_config_iso() { # stage
+    local stage=$1 cfg="$BUILD/config"
     rm -rf "$cfg"; mkdir -p "$cfg"
-    local pw; pw="Aa1!$(openssl rand -hex 16)"
-    (umask 077; echo "$pw" >"$BUILD/admin-password")
-    sed -e "s/@ADMIN_PASSWORD@/$pw/g" -e "s/@WIN_DRV@/$WIN_DRV/g" "$HERE/autounattend.xml" >"$cfg/autounattend.xml"
-    cp "$HERE/meda-setup.ps1" "$HERE/cloudbase-init.conf" "$cfg/"
-    cp "$DL/CloudbaseInitSetup_x64.msi" "$cfg/"
+    cp "$HERE/meda-setup.ps1" "$HERE/cloudbase-init.conf" "$DL/CloudbaseInitSetup_x64.msi" "$cfg/"
     echo "$WIN_DRV" >"$cfg/win-drv.txt"
+    echo "$stage" >"$cfg/stage.txt"
+    if [[ $stage == prepare ]]; then
+        local pw; pw="Aa1!$(openssl rand -hex 16)"
+        sed -e "s/@ADMIN_PASSWORD@/$pw/g" -e "s/@WIN_DRV@/$WIN_DRV/g" "$HERE/autounattend.xml" >"$cfg/autounattend.xml"
+    fi
     genisoimage -quiet -output "$BUILD/config.iso" -volid MEDACFG -joliet -rock "$cfg"
-    rm -f "$cfg/autounattend.xml" # holds the password; the ISO copy goes with $BUILD
+    rm -rf "$cfg" # the answer file holds the one-time build password
+}
 
-    rm -f "$DISK"
-    qemu-img create -f raw "$DISK" 40G >/dev/null
-    cp "$ovmf_vars" "$BUILD/OVMF_VARS.fd"
-    local serial="$BUILD/install-serial.log" qmp="$BUILD/qmp.sock"
+# Run one build stage under QEMU and watch it. Returns when the guest
+# printed $marker and powered off; any failure exits via install_failed.
+run_build_stage() { # stage disk disk-format vars marker start-budget stage-budget [extra qemu args]
+    local stage=$1 disk=$2 fmt=$3 vars=$4 marker=$5 start_budget=$6 stage_budget=$7
+    shift 7
+    local serial="$BUILD/serial-$stage.log" qmp="$BUILD/qmp.sock"
     : >"$serial"; rm -f "$qmp"
     mkdir -p "$BUILD/screens"
-
-    log "QEMU install starting (serial log: $serial)"
+    make_config_iso "$stage"
+    log "build stage $stage starting (serial log: $serial)"
+    STAGE_SERIAL=$serial
     local t0=$SECONDS
     INSTALL_T0=$SECONDS
-    qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp "$CPUS" -m 4096 \
-        -drive if=pflash,format=raw,readonly=on,file="$ovmf_code" \
-        -drive if=pflash,format=raw,file="$BUILD/OVMF_VARS.fd" \
-        -drive file="$DISK",if=none,id=root,format=raw,cache=unsafe \
+    # Devices match cloud-hypervisor's: modern-only virtio-blk and
+    # virtio-net (PCI IDs 1042/1041), so the drivers Windows binds here
+    # are the ones it needs under cloud-hypervisor. -nodefaults drops the
+    # default VGA/NIC; there is no network at all (restrict=on).
+    qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp "$CPUS" -m 4096 -nodefaults \
+        -drive if=pflash,format=raw,readonly=on,file="$OVMF_CODE" \
+        -drive if=pflash,format=raw,file="$vars" \
+        -drive file="$disk",if=none,id=root,format="$fmt",cache=unsafe \
         -device virtio-blk-pci,drive=root,disable-legacy=on \
-        -drive file="$DL/windows-server-2025-eval.iso",media=cdrom,readonly=on \
-        -drive file="$DL/virtio-win.iso",media=cdrom,readonly=on \
+        "$@" \
         -drive file="$BUILD/config.iso",media=cdrom,readonly=on \
-        -netdev user,id=n0,restrict=on -device virtio-net-pci,netdev=n0 \
-        -serial file:"$serial" -display none -vga std \
+        -netdev user,id=n0,restrict=on -device virtio-net-pci,netdev=n0,disable-legacy=on \
+        -vga std -serial file:"$serial" -display none \
         -qmp unix:"$qmp",server=on,wait=off &
     QEMU_PID=$!
-    tail --pid="$QEMU_PID" -n +1 -F "$serial" 2>/dev/null | sed -u 's/^/[install serial] /' &
+    tail --pid="$QEMU_PID" -n +1 -F "$serial" 2>/dev/null | sed -u "s/^/[$stage serial] /" &
     TAIL_PID=$!
     for _ in $(seq 50); do [[ -S "$qmp" ]] && break; sleep 0.2; done
     # Get past OVMF's "Press any key to boot from CD or DVD".
-    python3 -I "$HERE/qmp.py" "$qmp" press-enter 30 || true
-    # Watchdog: fail within STALL_SECONDS of the install going quiet.
+    [[ $stage != prepare ]] || python3 -I "$HERE/qmp.py" "$qmp" press-enter 30 || true
+    # Watchdog. Before meda-setup.ps1 starts there is no serial output, so
+    # the screen (setup progress, spinners) counts as progress too; after
+    # that the serial log alone must move (it logs at least every 10 s).
     local last_change=$SECONDS last_report=$SECONDS size=0 new_size hash="" new_hash
     local setup_start="" shot="$BUILD/screens/now.ppm"
     while kill -0 "$QEMU_PID" 2>/dev/null; do
-        if grep -q 'meda-setup: FAILED' "$serial"; then
-            install_failed "meda-setup.ps1 failed: $(grep -a 'meda-setup: FAILED' "$serial" | tail -1 | tr -d '\r')"
+        if grep -qa 'meda-setup: FAILED' "$serial"; then
+            install_failed "stage $stage: $(grep -a 'meda-setup: FAILED' "$serial" | tail -1 | tr -d '\r')"
         fi
         new_size=$(stat -c %s "$serial")
         if ((new_size != size)); then size=$new_size; last_change=$SECONDS; fi
-        if [[ -z "$setup_start" ]] && grep -q 'meda-setup: start' "$serial"; then
+        if [[ -z "$setup_start" ]] && grep -qa 'meda-setup: start' "$serial"; then
             setup_start=$SECONDS
-            result "  - Windows Setup to first logon: $((SECONDS - t0))s"
+            result "  - stage $stage: guest script started after $((SECONDS - t0))s"
         fi
         if [[ -z "$setup_start" ]]; then
-            # Before meda-setup.ps1 there is no serial output; the screen
-            # (setup progress, spinners) shows Windows is moving.
             if python3 -I "$HERE/qmp.py" "$qmp" screendump "$shot" 2>/dev/null; then
                 new_hash=$(sha256sum "$shot" | cut -c1-64)
                 if [[ "$new_hash" != "$hash" ]]; then hash=$new_hash; last_change=$SECONDS; fi
             fi
-            ((SECONDS - t0 < INSTALL_BUDGET)) || install_failed "Windows Setup did not reach first logon within ${INSTALL_BUDGET}s"
+            ((SECONDS - t0 < start_budget)) || install_failed "stage $stage: guest script did not start within ${start_budget}s"
         else
-            ((SECONDS - setup_start < SETUP_BUDGET)) || install_failed "meda-setup.ps1 and sysprep did not finish within ${SETUP_BUDGET}s"
+            ((SECONDS - setup_start < stage_budget)) || install_failed "stage $stage: not finished within ${stage_budget}s"
         fi
         if ((SECONDS - last_change > STALL_SECONDS)); then
             if [[ -z "$setup_start" ]]; then
-                install_failed "no serial output and no screen change for ${STALL_SECONDS}s (a dialog waiting for input?)"
+                install_failed "stage $stage: no serial output and no screen change for ${STALL_SECONDS}s (a dialog waiting for input?)"
             else
-                install_failed "meda-setup.ps1 went quiet for ${STALL_SECONDS}s (it logs at least every 10 s)"
+                install_failed "stage $stage: meda-setup.ps1 went quiet for ${STALL_SECONDS}s (it logs at least every 10 s)"
             fi
         fi
         if ((SECONDS - last_report >= 30)); then
-            log "install: $((SECONDS - t0))s, last change $((SECONDS - last_change))s ago, ${setup_start:+meda-setup running}${setup_start:-Windows Setup}"
+            log "stage $stage: $((SECONDS - t0))s, last change $((SECONDS - last_change))s ago"
             last_report=$SECONDS
         fi
         sleep 5
@@ -481,15 +531,67 @@ build_image() {
     wait "$QEMU_PID" || true
     QEMU_PID=""
     stop_tail
-    if grep -q 'meda-setup: FAILED' "$serial"; then die "meda-setup.ps1 failed: $(grep 'meda-setup: FAILED' "$serial")"; fi
-    grep -q 'meda-setup: sysprep: resealed' "$serial" || install_failed "QEMU exited before sysprep resealed the image"
-    [[ -z "$setup_start" ]] || result "  - meda-setup.ps1 + sysprep: $((SECONDS - setup_start))s"
-    touch "$DISK.done"
-    result "- Image build: OK in $((SECONDS - t0))s (QEMU install + setup + sysprep)"
-    if grep -q 'meda-setup: WARN' "$serial"; then
-        result "  - image setup warnings (settings that did not apply):"
-        grep 'meda-setup: WARN' "$serial" | tr -d '\r' | sed 's/^/    > /' >>"$RESULTS"
+    if grep -qa 'meda-setup: FAILED' "$serial"; then
+        install_failed "stage $stage: $(grep -a 'meda-setup: FAILED' "$serial" | tail -1 | tr -d '\r')"
     fi
+    grep -qa "meda-setup: $marker" "$serial" || install_failed "stage $stage: QEMU exited without the '$marker' marker"
+    if grep -qa 'meda-setup: WARN' "$serial"; then
+        result "  - stage $stage warnings (settings that did not apply):"
+        grep -a 'meda-setup: WARN' "$serial" | tr -d '\r' | sed 's/^/    > /' >>"$RESULTS"
+    fi
+    result "- Build stage $stage: OK in $((SECONDS - t0))s"
+}
+
+build_image() {
+    OVMF_CODE="" OVMF_VARS=""
+    local f
+    for f in /usr/share/OVMF/OVMF_CODE_4M.fd /usr/share/OVMF/OVMF_CODE.fd; do [[ -f $f ]] && { OVMF_CODE=$f; break; }; done
+    for f in /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do [[ -f $f ]] && { OVMF_VARS=$f; break; }; done
+    if [[ "${RESUME:-0}" == 1 ]]; then
+        log "RESUME=1: last checkpoint is '$(cat "$CHECKPOINT_FILE" 2>/dev/null || echo none)'"
+    else
+        log "fresh build (set RESUME=1 to continue from the last checkpoint)"
+        rm -rf --one-file-system -- "$BUILD"
+        mkdir -p "$BUILD"
+    fi
+    if checkpoint_reached done; then log "image $DISK is built"; return; fi
+
+    if ! checkpoint_reached installed; then
+        rm -f "$BUILD/stage-installed.raw"
+        qemu-img create -f raw "$BUILD/stage-installed.raw" 40G >/dev/null
+        cp "$OVMF_VARS" "$BUILD/vars-work.fd"
+        run_build_stage prepare "$BUILD/stage-installed.raw" raw "$BUILD/vars-work.fd" \
+            'checkpoint: installed' "$INSTALL_BUDGET" 300 \
+            -drive file="$DL/windows-server-2025-eval.iso",media=cdrom,readonly=on \
+            -drive file="$DL/virtio-win.iso",media=cdrom,readonly=on
+        mv "$BUILD/vars-work.fd" "$BUILD/vars-installed.fd"
+        echo installed >"$CHECKPOINT_FILE"
+    fi
+    if ! checkpoint_reached configured; then
+        rm -f "$BUILD/stage-configured.qcow2"
+        qemu-img create -q -f qcow2 -b "$BUILD/stage-installed.raw" -F raw "$BUILD/stage-configured.qcow2"
+        cp "$BUILD/vars-installed.fd" "$BUILD/vars-work.fd"
+        run_build_stage configure "$BUILD/stage-configured.qcow2" qcow2 "$BUILD/vars-work.fd" \
+            'checkpoint: configured' 300 "$SETUP_BUDGET" \
+            -drive file="$DL/virtio-win.iso",media=cdrom,readonly=on
+        mv "$BUILD/vars-work.fd" "$BUILD/vars-configured.fd"
+        echo configured >"$CHECKPOINT_FILE"
+    fi
+    if ! checkpoint_reached sealed; then
+        rm -f "$BUILD/stage-sealed.qcow2"
+        qemu-img create -q -f qcow2 -b "$BUILD/stage-configured.qcow2" -F qcow2 "$BUILD/stage-sealed.qcow2"
+        cp "$BUILD/vars-configured.fd" "$BUILD/vars-work.fd"
+        run_build_stage seal "$BUILD/stage-sealed.qcow2" qcow2 "$BUILD/vars-work.fd" \
+            'sysprep: resealed' 300 1200
+        rm -f "$BUILD/vars-work.fd"
+        echo sealed >"$CHECKPOINT_FILE"
+    fi
+    log "flattening the sealed image into $DISK"
+    local t0=$SECONDS
+    rm -f "$DISK"
+    qemu-img convert -O raw "$BUILD/stage-sealed.qcow2" "$DISK"
+    echo done >"$CHECKPOINT_FILE"
+    result "- Flattened to raw in $((SECONDS - t0))s"
 }
 
 # Run a PowerShell script in the guest. OpenSSH for Windows hands remote
@@ -560,8 +662,16 @@ inspect_guest() { # name host label
         "autologon=" + (Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon").AutoAdminLogon
         "autologon_password_set=" + [bool](Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon").DefaultPassword
         "sessions=" + ((quser 2>&1 | Out-String).Trim() -replace "\s+", " ")
+        "utc_epoch=" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
     ' 2>&1) || out="ssh command failed: $out"
     printf '%s\n' "$out" | sed "s/^/[$label guest] /"
+    # Guest clock against the host's: a restored clone wakes up with the
+    # template's time, and nothing in the guest corrects it (no NTP).
+    local g_epoch
+    g_epoch=$(printf '%s\n' "$out" | tr -d '\r' | sed -n 's/^utc_epoch=//p')
+    if [[ "$g_epoch" =~ ^[0-9]+$ ]]; then
+        result "  - $label guest clock: $((g_epoch - $(date +%s)))s off the host"
+    fi
     {
         echo "  - $label guest facts (expected IP $subnet.2/24, gateway $subnet.1):"
         printf '%s\n' "$out" | tr -d '\r' | sed 's/^/    - /'
@@ -677,21 +787,41 @@ snapshot_restore() {
     unset MEDA_EXPERIMENTAL_WINDOWS_SNAPSHOT
 }
 
+# Import the built image into this run's meda store, unless the same disk
+# (size and mtime) was imported already.
+import_image() {
+    local stamp="$MEDA_ASSET_DIR/imported-windows.stamp" now
+    now=$(stat -c '%s %Y' "$DISK")
+    if [[ -f "$stamp" && "$(cat "$stamp")" == "$now" ]]; then
+        log "image already imported"
+        return
+    fi
+    local t0=$SECONDS
+    "$MEDA" --json create-image meda-windows-test --tag latest "${IMG_ARGS[@]}" --from-disk "$DISK" --os windows >/dev/null
+    echo "$now" >"$stamp"
+    result "- Imported into meda as a windows image in $((SECONDS - t0))s"
+}
+
+has_phase() { [[ ",$PHASES," == *",$1,"* ]]; }
+
 inner_main() {
     [[ -n "${TESTNS:-}" && "$(ip netns identify $$)" == "$TESTNS" ]] || die "inner phase must run inside its private netns"
     trap inner_cleanup EXIT
     trap 'exit 130' INT TERM HUP
-    build_image
+    log "phases: $PHASES"
+    if has_phase build; then build_image; fi
+    checkpoint_reached done || die "no built image at $DISK (run the build phase, or RESUME=1 to finish it)"
     result "- Image disk: $(du -h --apparent-size "$DISK" | cut -f1) virtual, $(du -h "$DISK" | cut -f1) allocated"
-    "$MEDA" --json create-image meda-windows-test --tag latest "${IMG_ARGS[@]}" --from-disk "$DISK" --os windows >/dev/null
-    result "- Imported into meda as a windows image"
+    if has_phase qcow2 || has_phase raw || has_phase autologon || has_phase snapshot; then
+        import_image
+    fi
     printf '\n## Results\n' >>"$RESULTS"
-    cold_boot qcow2 qcow2
-    cold_boot raw raw
+    if has_phase qcow2; then cold_boot qcow2 qcow2; fi
+    if has_phase raw; then cold_boot raw raw; fi
     # Interactive-mode runner: expect autologon=1, a password set, and a
     # console session for cirun in `sessions=`.
-    cold_boot autologon qcow2 --windows-autologon
-    snapshot_restore
+    if has_phase autologon; then cold_boot autologon qcow2 --windows-autologon; fi
+    if has_phase snapshot; then snapshot_restore; fi
 }
 
 if [[ $PHASE == outer ]]; then outer_main "$@"; else inner_main; fi

@@ -1,6 +1,14 @@
-# Runs once at the first autologon of the image build (see
-# autounattend.xml). Prepares the image for meda, then generalizes it with
-# sysprep and shuts down, which ends the QEMU install.
+# meda's Windows image build, in three stages. Each one ends by shutting
+# the machine down, so the host can checkpoint the disk and resume a later
+# run from there. The host puts the stage name in stage.txt on the config
+# CD, together with the latest copy of this script:
+#   prepare    first autologon (autounattend.xml FirstLogonCommands):
+#              register a startup task that runs this script from the
+#              config CD at every boot.  Marker: "checkpoint: installed"
+#   configure  drivers, sshd, lockdown, headless settings, Cloudbase-Init.
+#              Marker: "checkpoint: configured"
+#   seal       sysprep generalize with meda's answer file.
+#              Marker: "sysprep: resealed"
 #
 # Every step logs to COM1, which QEMU writes to install-serial.log on the
 # host, so test-on-kvm-host.sh shows progress live; long steps log every
@@ -27,10 +35,76 @@ trap {
 }
 
 $cfg = Split-Path -Parent $MyInvocation.MyCommand.Path
-$drv = Get-Content (Join-Path $cfg 'win-drv.txt') -Raw
-$drv = $drv.Trim()
-Log "start (config CD $cfg, driver dir $drv)"
+$drv = (Get-Content (Join-Path $cfg 'win-drv.txt') -Raw).Trim()
+$stage = (Get-Content (Join-Path $cfg 'stage.txt') -Raw).Trim()
+Log "start stage $stage (config CD $cfg, driver dir $drv)"
+$medaDir = 'C:\ProgramData\meda'
+New-Item -ItemType Directory -Force -Path $medaDir | Out-Null
 
+# Native commands do not raise PowerShell errors; check their exit codes.
+function Run([string]$exe, [string[]]$argv) {
+    & $exe @argv | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "$exe $argv exited $LASTEXITCODE" }
+}
+
+# Run a process with a time budget, logging that it is still running every
+# 10 s so the host can tell slow from stuck. Throws on timeout or a
+# non-zero exit code. $watch, if given, is called every 10 s and may throw
+# (e.g. on an error log line) or return a progress string.
+function Wait-Step([string]$name, [int]$budget, [System.Diagnostics.Process]$proc, [scriptblock]$watch) {
+    $t0 = Get-Date
+    # Without touching Handle first, ExitCode of a Start-Process -PassThru
+    # process can read as empty after it exits.
+    $null = $proc.Handle
+    while (-not $proc.WaitForExit(10000)) {
+        $secs = [int]((Get-Date) - $t0).TotalSeconds
+        $extra = if ($watch) { & $watch } else { '' }
+        Log "$name still running (${secs}s) $extra"
+        if ($secs -gt $budget) {
+            try { $proc.Kill() } catch {}
+            throw "$name exceeded its ${budget}s budget"
+        }
+    }
+    if ($proc.ExitCode -ne 0) { throw "$name exit code $($proc.ExitCode)" }
+    Log "$name done in $([int]((Get-Date) - $t0).TotalSeconds)s"
+}
+
+# Best-effort registry write (see the headless settings below).
+function Set-Reg([string]$path, [string]$name, $value, [string]$type = 'DWord') {
+    try {
+        if (-not (Test-Path $path)) { New-Item -Path $path -Force -ErrorAction Stop | Out-Null }
+        New-ItemProperty -Path $path -Name $name -Value $value -PropertyType $type -Force -ErrorAction Stop | Out-Null
+    } catch {
+        Log "WARN: could not set $path\$name : $_"
+    }
+}
+
+function Checkpoint([string]$name) {
+    Log "checkpoint: $name"
+    $port.Close()
+    Stop-Computer -Force
+    exit 0
+}
+
+if ($stage -eq 'prepare') {
+    # Every later stage runs at boot as SYSTEM from whatever config CD the
+    # host attached, so a fixed script takes effect on resume. CD drives
+    # can mount a little after the task starts, hence the retries.
+    Set-Content -Path "$medaDir\stage-runner.ps1" -Value @'
+for ($i = 0; $i -lt 60; $i++) {
+    foreach ($d in 'D', 'E', 'F', 'G', 'H', 'I') {
+        if (Test-Path "${d}:\meda-setup.ps1") { & "${d}:\meda-setup.ps1"; exit $LASTEXITCODE }
+    }
+    Start-Sleep 2
+}
+'@
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File $medaDir\stage-runner.ps1"
+    Register-ScheduledTask -TaskName 'meda-stage' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) `
+        -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
+    Checkpoint 'installed'
+}
+
+if ($stage -eq 'configure') {
 # virtio-win drivers: network (NetKvm), entropy (viorng), serial
 # (vioserial), balloon. viostor was loaded by Setup already.
 $virtio = Get-PSDrive -PSProvider FileSystem |
@@ -63,8 +137,10 @@ if (-not (Get-NetFirewallRule -Name OpenSSH-Server-In-TCP -ErrorAction SilentlyC
     New-NetFirewallRule -Name OpenSSH-Server-In-TCP -DisplayName 'OpenSSH Server (sshd)' `
         -Enabled True -Direction Inbound -Protocol TCP -Action Allow -LocalPort 22 | Out-Null
 }
-# The rule may ship disabled.
+# The rule may ship disabled or limited to Domain/Private networks; a
+# meda VM's network is an unidentified (Public) one.
 Enable-NetFirewallRule -Name OpenSSH-Server-In-TCP
+Set-NetFirewallRule -Name OpenSSH-Server-In-TCP -Profile Any
 Log 'sshd enabled'
 
 # Nothing but sshd is reachable: RDP off, WinRM off, file sharing closed.
@@ -77,38 +153,12 @@ Get-NetFirewallRule -DisplayGroup 'Windows Remote Management' -ErrorAction Silen
 Get-NetFirewallRule -DisplayGroup 'File and Printer Sharing' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
 Log 'RDP, WinRM and file sharing disabled'
 
-# Native commands do not raise PowerShell errors; check their exit codes.
-function Run([string]$exe, [string[]]$argv) {
-    & $exe @argv | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "$exe $argv exited $LASTEXITCODE" }
-}
 # COM1 carries boot progress (Cloudbase-Init's first-boot log and the
 # meda-boot status task below), so EMS/SAC stays off: EMS would hold the
 # port. No boot menu wait.
 Run bcdedit.exe @('/timeout', '0')
 Log 'boot menu timeout 0'
 
-# Run a process with a time budget, logging that it is still running every
-# 10 s so the host can tell slow from stuck. Throws on timeout or a
-# non-zero exit code. $watch, if given, is called every 10 s and may throw
-# (e.g. on an error log line) or return a progress string.
-function Wait-Step([string]$name, [int]$budget, [System.Diagnostics.Process]$proc, [scriptblock]$watch) {
-    $t0 = Get-Date
-    # Without touching Handle first, ExitCode of a Start-Process -PassThru
-    # process can read as empty after it exits.
-    $null = $proc.Handle
-    while (-not $proc.WaitForExit(10000)) {
-        $secs = [int]((Get-Date) - $t0).TotalSeconds
-        $extra = if ($watch) { & $watch } else { '' }
-        Log "$name still running (${secs}s) $extra"
-        if ($secs -gt $budget) {
-            try { $proc.Kill() } catch {}
-            throw "$name exceeded its ${budget}s budget"
-        }
-    }
-    if ($proc.ExitCode -ne 0) { throw "$name exit code $($proc.ExitCode)" }
-    Log "$name done in $([int]((Get-Date) - $t0).TotalSeconds)s"
-}
 
 # Headless CI runner settings: no first-run, OOBE or interactive prompts,
 # no updates or restarts mid-job, no sleep. Most come from GitHub's
@@ -117,14 +167,6 @@ function Wait-Step([string]$name, [int]$budget, [System.Diagnostics.Process]$pro
 # at commit 1ede08b87c78b9a8871f4761a20f9b5fd94796c4). Each one is
 # best-effort: some keys (e.g. WaaSMedicSvc) are protected on newer
 # Windows, and one refusal must not abort the image build.
-function Set-Reg([string]$path, [string]$name, $value, [string]$type = 'DWord') {
-    try {
-        if (-not (Test-Path $path)) { New-Item -Path $path -Force -ErrorAction Stop | Out-Null }
-        New-ItemProperty -Path $path -Name $name -Value $value -PropertyType $type -Force -ErrorAction Stop | Out-Null
-    } catch {
-        Log "WARN: could not set $path\$name : $_"
-    }
-}
 $pol = 'HKLM:\SOFTWARE\Policies\Microsoft'
 $cv = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion'
 
@@ -276,7 +318,9 @@ if ($port) { $port.Close() }
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File $bootDir\boot-status.ps1"
 Register-ScheduledTask -TaskName 'meda-boot-status' -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) `
     -User 'SYSTEM' -RunLevel Highest -Force | Out-Null
-Log 'meda-boot status task registered'
+# Off until the seal stage: during the build, COM1 belongs to this script.
+Disable-ScheduledTask -TaskName 'meda-boot-status' | Out-Null
+Log 'meda-boot status task registered (enabled at seal)'
 
 # Defender: CI images do not scan every build file (actions/runner-images
 # Configure-WindowsDefender.ps1); real-time scanning and first-boot scans
@@ -292,6 +336,71 @@ foreach ($pref in @(
     try { Set-MpPreference @pref -ErrorAction Stop } catch { Log "WARN: Set-MpPreference $($pref.Keys): $_" }
 }
 Log 'Defender scanning off'
+Checkpoint 'configured'
+}
+
+if ($stage -ne 'seal') { throw "unknown stage '$stage'" }
+$confDir = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\conf'
+$cbiExe = 'C:\Program Files\Cloudbase Solutions\Cloudbase-Init\Python\Scripts\cloudbase-init.exe'
+foreach ($f in $cbiExe, "$confDir\cloudbase-init.conf", "$confDir\cloudbase-init-unattend.conf") {
+    if (-not (Test-Path $f)) { throw "missing $f; rerun from the installed checkpoint" }
+}
+# Image VMs must not run the build stages; boot status reporting starts.
+Unregister-ScheduledTask -TaskName 'meda-stage' -Confirm:$false
+Enable-ScheduledTask -TaskName 'meda-boot-status' | Out-Null
+Remove-Item -Force -ErrorAction SilentlyContinue C:\meda-setup.log
+
+# meda's sysprep answer file. Specialize runs Cloudbase-Init exactly as its
+# installer's Unattend.xml does (CloudbaseInitSetup/Unattend.xml in
+# cloudbase/cloudbase-init-installer at 514d5acc885665b694bc19126d037b591b3c66d7,
+# including the "exit 1" reboot request). oobeSystem skips every OOBE
+# page, and gives the built-in Administrator a random password that is
+# never stored, so Windows Server has nothing to ask on first boot.
+# Windows removes passwords from its cached copy of the answer file.
+$adminPw = -join ((48..57) + (65..90) + (97..122) | Get-Random -Count 32 | ForEach-Object { [char]$_ }) + 'Aa1'
+$answer = "$medaDir\sysprep-unattend.xml"
+Set-Content -Encoding UTF8 -Path $answer -Value @"
+<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+  <settings pass="generalize">
+    <component name="Microsoft-Windows-PnpSysprep" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <PersistAllDeviceInstalls>true</PersistAllDeviceInstalls>
+    </component>
+  </settings>
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Deployment" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Path>cmd.exe /c ""$cbiExe" --config-file "$confDir\cloudbase-init-unattend.conf" &amp;&amp; exit 1 || exit 2"</Path>
+          <Description>Run Cloudbase-Init (meda user-data, network, hostname)</Description>
+          <WillReboot>OnRequest</WillReboot>
+        </RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
+  </settings>
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideLocalAccountScreen>true</HideLocalAccountScreen>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <NetworkLocation>Work</NetworkLocation>
+        <ProtectYourPC>3</ProtectYourPC>
+        <SkipMachineOOBE>true</SkipMachineOOBE>
+        <SkipUserOOBE>true</SkipUserOOBE>
+      </OOBE>
+      <UserAccounts>
+        <AdministratorPassword><Value>$adminPw</Value><PlainText>true</PlainText></AdministratorPassword>
+      </UserAccounts>
+      <TimeZone>UTC</TimeZone>
+    </component>
+  </settings>
+</unattend>
+"@
+$adminPw = $null
+[xml](Get-Content -Raw $answer) | Out-Null  # fail here, not in sysprep, if it is not valid XML
 
 # sysprep runs with /quit, exits 0 once the image is generalized, and this
 # script checks the reseal state and powers off itself. The host takes the
@@ -299,7 +408,7 @@ Log 'Defender scanning off'
 Log 'sysprep: generalize'
 $panther = 'C:\Windows\System32\Sysprep\Panther'
 $p = Start-Process C:\Windows\System32\Sysprep\sysprep.exe -PassThru -ArgumentList @(
-    "/generalize", "/oobe", "/quit", "/quiet", "/unattend:`"$confDir\Unattend.xml`"")
+    "/generalize", "/oobe", "/quit", "/quiet", "/unattend:`"$answer`"")
 # Progress: the last line of setupact.log. Any line in setuperr.log is a
 # failure; sysprep would otherwise sit there until the budget runs out.
 # Wait-Step throws on a non-zero exit code.

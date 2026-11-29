@@ -54,6 +54,34 @@ Not answered by the script: whether a plain (non-overlay) qcow2 boots,
 since meda never makes one. Also boot with less than `MEM` (default 4G);
 rerun with `MEM=2G` to check that.
 
+## Predicted failures, step by step
+
+Each step below was walked against cloud-hypervisor v51.2's
+`docs/windows.md`, Cloudbase-Init 1.1.9's source, its installer's
+`Unattend.xml` and Windows Server sysprep behaviour. Every step has a
+serial marker and a time budget. A stuck step fails within about 90 s,
+with a screenshot (build) and the last serial lines in
+`$WORK/evidence/`. `RESUME=1` then restarts from the last checkpoint.
+
+| Step | What can break | Handling |
+|---|---|---|
+| Windows Setup (stage prepare) | A setup or OOBE dialog waits for input | Screen and serial watched: no change for 90 s fails with a screenshot. Budget `INSTALL_BUDGET` until the guest script starts |
+| Drivers (configure) | QEMU's devices differ from cloud-hypervisor's, so Windows lacks the right driver on the CH device | QEMU now uses modern-only virtio-blk and virtio-net (PCI 1042/1041), the same IDs cloud-hypervisor exposes; viostor, NetKVM, viorng, vioserial and Balloon from `2k25\amd64` |
+| sshd firewall | The OpenSSH rule may cover only Domain/Private; a meda VM's network is Public | Rule set to `-Profile Any` |
+| Long guest steps | Hang without output | `Wait-Step`: progress every 10 s, budget, non-zero exit fails |
+| sysprep (seal) | Usage dialog (unquoted path), exit 0 without shutdown, errors only in `setuperr.log` | Quoted path, `/quiet /quit`, `setuperr.log` watched, `ImageState` polled to `IMAGE_STATE_GENERALIZE_RESEAL_TO_OOBE`, then `Stop-Computer`. Marker `sysprep: resealed` |
+| First boot OOBE | Server asks for an Administrator password, or shows region and privacy pages; there is no screen under cloud-hypervisor | meda's own sysprep answer file: every OOBE skip, plus a random Administrator password that is never stored. The `CurrentVersion\OOBE` and privacy registry values are set too |
+| Specialize pass | Cloudbase-Init must run before the first logon | The same RunSynchronous command as Cloudbase-Init's installer (`&& exit 1` asks Windows for a reboot); its log goes to COM1 |
+| Boot under cloud-hypervisor | Address space above 39 bits | meda passes `max_phys_bits=39` for Windows (guide: "tested to support at least 39-bit") |
+| Boot under cloud-hypervisor | Firmware, boot entry | `--firmware CLOUDHV.fd`, pinned. CH keeps no UEFI variables, so boot relies on the fallback `\EFI\Boot\bootx64.efi` that Windows Setup writes (unverified) |
+| Seed ISO | Attached as a virtio-blk disk, not a CD-ROM | Cloudbase-Init's raw-disk scan reads ISO9660 from any disk (`osconfigdrive/windows.py`). An offline disk (Server SAN policy) is still read raw (unverified). The watchdog's timeline shows whether Cloudbase-Init ran |
+| Static IP | NetworkConfigPlugin needs the adapter by MAC; DHCP never answers | netplan v2 with `match.macaddress`; if the plugin fails in specialize it is not marked done, so the service retries at boot. `meda-boot` reports the IP on serial |
+| Keys | sshd ignores `administrators_authorized_keys` with a loose ACL | `icacls /inheritance:r`, SYSTEM and Administrators only, by SID |
+| SSH ready | sshd up but the key or IP missing | `meda-boot: ready` only when sshd runs, the key exists and Cloudbase-Init finished; SSH must answer 30 s later |
+| Clock | Restored clones keep the template's time; there is no NTP in the test netns | Measured: `guest clock: Ns off the host`. Timezone and RTC are both UTC. Not fixed |
+| Snapshot/restore | Hyper-V enlightenment state across restore is not covered by cloud-hypervisor's docs | Template watched while meda builds it; the restored clone must answer SSH within 60 s |
+| Import | Hashing a 40 GB sparse disk takes time | Done once per built disk; later runs skip it (size + mtime stamp) |
+
 ## Pinned inputs
 
 | Input | Version | sha256 | Note |
