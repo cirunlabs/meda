@@ -214,6 +214,22 @@ ethernets:
         }
     }
 
+    /// Whether a booted VM's guest finished its first-boot setup, so a
+    /// snapshot of it restores a ready machine. Linux: always (sshd up is
+    /// enough). Windows: the image's boot-status task printed
+    /// `meda-boot: ready` on the serial console (in the VM dir's ch.log)
+    /// once sshd runs, the key is in place and Cloudbase-Init finished.
+    pub fn boot_ready(self, vm_dir: &Path) -> bool {
+        match self {
+            GuestOs::Linux => true,
+            // The serial log is raw bytes; search it as bytes.
+            GuestOs::Windows => std::fs::read(vm_dir.join("ch.log")).is_ok_and(|log| {
+                log.windows(b"meda-boot: ready".len())
+                    .any(|w| w == b"meda-boot: ready")
+            }),
+        }
+    }
+
     /// How long `meda run` waits for a freshly booted template's sshd.
     /// The Windows figure covers specialize, Cloudbase-Init and its
     /// possible hostname reboot; it is an estimate until measured.
@@ -572,6 +588,28 @@ mod tests {
         for linux_only in ["ens4", "accept-ra", "link-local"] {
             assert!(!nc.contains(linux_only), "{linux_only} in {nc}");
         }
+    }
+
+    #[test]
+    fn windows_is_ready_only_after_its_boot_status_says_so() {
+        let tmp = TempDir::new().unwrap();
+        assert!(GuestOs::Linux.boot_ready(tmp.path()));
+        assert!(!GuestOs::Windows.boot_ready(tmp.path()));
+
+        let log = tmp.path().join("ch.log");
+        std::fs::write(
+            &log,
+            "meda-boot: start\r\nmeda-boot: cloudbase-init=Running sshd=Running\r\n",
+        )
+        .unwrap();
+        assert!(!GuestOs::Windows.boot_ready(tmp.path()));
+
+        std::fs::write(
+            &log,
+            b"meda-boot: start\r\n\x00\xffmeda-boot: ready after 12s\r\n",
+        )
+        .unwrap();
+        assert!(GuestOs::Windows.boot_ready(tmp.path()));
     }
 
     #[test]

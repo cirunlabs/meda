@@ -1748,7 +1748,7 @@ async fn run_instant_core(
             windows_autologon: options.windows_autologon,
         };
         run_from_local(config, &image_ref, &local, tpl_opts, true).await?;
-        wait_template_ssh(config, &template_name, os.ssh_ready_timeout()).await?;
+        wait_template_ssh(config, &template_name, os, os.ssh_ready_timeout()).await?;
         crate::snapshot::snapshot(config, &template_name, true).await?;
         vm::stop(config, &template_name, true).await?;
     }
@@ -1939,9 +1939,13 @@ fn image_slug(image_ref: &ImageRef) -> String {
 
 /// Wait for the template VM's SSH to come up (bounded, single-shot
 /// probe per try, `timeout` total). Used once per image-template build.
+/// Waits for sshd's banner and, for Windows, for the guest to report its
+/// first-boot setup done (GuestOs::boot_ready), so the snapshot holds a
+/// ready machine. Fails at once if the template's hypervisor exits.
 async fn wait_template_ssh(
     config: &Config,
     vm_name: &str,
+    os: crate::guest::GuestOs,
     timeout: std::time::Duration,
 ) -> Result<()> {
     use std::io::Read;
@@ -1959,14 +1963,25 @@ async fn wait_template_ssh(
         if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
             s.set_read_timeout(Some(Duration::from_secs(2))).ok();
             let mut buf = [0u8; 1];
-            if s.read(&mut buf).ok() == Some(1) {
+            if s.read(&mut buf).ok() == Some(1) && os.boot_ready(&config.vm_dir(vm_name)) {
                 return Ok(());
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
+        if !vm::check_vm_running(config, vm_name)? {
+            return Err(Error::Other(format!(
+                "template VM {vm_name} stopped while booting; see {}",
+                config.vm_dir(vm_name).join("ch.log").display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
     Err(Error::Other(format!(
-        "template VM {vm_name} never reached SSH within {}s",
+        "template VM {vm_name} was not ready (sshd{}) within {}s",
+        if os == crate::guest::GuestOs::Windows {
+            " and meda-boot: ready"
+        } else {
+            ""
+        },
         timeout.as_secs()
     )))
 }
