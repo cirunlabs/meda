@@ -90,6 +90,78 @@ impl GuestOs {
         None
     }
 
+    /// user-data meda puts on the `cidata` seed ISO when the caller gives
+    /// none: user `cirun`, administrator, logging in with `public_key`.
+    pub fn default_user_data(self, public_key: &str) -> String {
+        match self {
+            GuestOs::Linux => format!(
+                r#"#cloud-config
+users:
+  - name: cirun
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    passwd: $6$ep7LxhhmhQHf.TiY$qPJVJQCnPMnyFdmD0ymP7CH2dos0awET8JlSzDqoiK6AOQwDpx8fCLJ1C5c7nvkVJbIpQCOalC8l2BGkRzogM.
+    lock_passwd: false
+    inactive: false
+    groups: sudo
+    shell: /bin/bash
+    ssh_authorized_keys:
+      - {public_key}
+ssh_pwauth: true
+"#
+            ),
+            // Read by Cloudbase-Init's cloud-config plugin, which supports
+            // write_files, set_hostname, ntp, groups, users and runcmd:
+            // https://github.com/cloudbase/cloudbase-init/blob/734e2df01ea2195ba3dc886b5fd256e3e7ee3c66/cloudbaseinit/plugins/common/userdataplugins/cloudconfigplugins/factory.py#L22-L41
+            // `users` creates cirun with a random password and puts the key
+            // in its profile's .ssh/authorized_keys (users.py#L34-L175).
+            // OpenSSH for Windows ignores that file for members of
+            // Administrators and reads administrators_authorized_keys,
+            // which must be accessible only to SYSTEM and Administrators:
+            // https://learn.microsoft.com/en-us/windows-server/administration/openssh/openssh_keymanagement
+            // runcmd runs under cmd.exe. SIDs instead of group names keep
+            // the ACL right on localized Windows.
+            GuestOs::Windows => format!(
+                r#"#cloud-config
+users:
+  - name: cirun
+    groups: Administrators
+    ssh_authorized_keys:
+      - {public_key}
+write_files:
+  - path: C:\ProgramData\ssh\administrators_authorized_keys
+    content: "{public_key}\n"
+runcmd:
+  - 'icacls.exe C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant *S-1-5-32-544:F /grant *S-1-5-18:F'
+"#
+            ),
+        }
+    }
+
+    /// network-config for the guest NIC with MAC `mac`: static
+    /// `<subnet>.2/24` behind gateway `<subnet>.1`.
+    pub fn network_config(self, mac: &str, subnet: &str) -> String {
+        match self {
+            GuestOs::Linux => crate::network::guest_network_config(mac, subnet),
+            // Cloudbase-Init's NoCloud netplan v2 parser reads
+            // match.macaddress (required to find the adapter), addresses
+            // (CIDR), gateway4 and nameservers; the adapter is renamed to
+            // the YAML key unless set-name is given:
+            // https://github.com/cloudbase/cloudbase-init/blob/734e2df01ea2195ba3dc886b5fd256e3e7ee3c66/cloudbaseinit/metadata/services/nocloudservice.py#L285-L527
+            GuestOs::Windows => format!(
+                r#"version: 2
+ethernets:
+  Ethernet:
+    match:
+      macaddress: {mac}
+    addresses: [{subnet}.2/24]
+    gateway4: {subnet}.1
+    nameservers:
+      addresses: [8.8.8.8, 1.1.1.1]
+"#
+            ),
+        }
+    }
+
     /// Value written to manifest metadata and VM dirs.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -196,6 +268,72 @@ mod tests {
 
         config.windows_snapshot = true;
         assert_eq!(GuestOs::Windows.snapshot_blocker(&config), None);
+    }
+
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAexample cirun@example.com";
+
+    #[test]
+    fn linux_user_data_is_cloud_init_with_the_key_for_cirun() {
+        let ud = GuestOs::Linux.default_user_data(KEY);
+        assert!(
+            ud.starts_with("#cloud-config\nusers:\n  - name: cirun\n"),
+            "{ud}"
+        );
+        assert!(ud.contains("    shell: /bin/bash\n"), "{ud}");
+        assert!(
+            ud.contains(&format!("    ssh_authorized_keys:\n      - {KEY}\n")),
+            "{ud}"
+        );
+    }
+
+    #[test]
+    fn windows_user_data_makes_cirun_an_administrator_with_the_key() {
+        let ud = GuestOs::Windows.default_user_data(KEY);
+        assert!(ud.starts_with("#cloud-config\n"), "{ud}");
+        assert!(
+            ud.contains("  - name: cirun\n    groups: Administrators\n"),
+            "{ud}"
+        );
+        // No Linux-only fields: Cloudbase-Init would read passwd as a
+        // plain-text password and the shell does not exist.
+        assert!(!ud.contains("passwd:"), "{ud}");
+        assert!(!ud.contains("/bin/bash"), "{ud}");
+    }
+
+    #[test]
+    fn windows_user_data_writes_the_key_where_sshd_reads_it_for_admins() {
+        let ud = GuestOs::Windows.default_user_data(KEY);
+        assert!(
+            ud.contains("  - path: C:\\ProgramData\\ssh\\administrators_authorized_keys\n"),
+            "{ud}"
+        );
+        assert!(ud.contains(&format!("    content: \"{KEY}\\n\"\n")), "{ud}");
+        // sshd ignores the file unless only SYSTEM and Administrators
+        // can access it.
+        assert!(ud.contains("/inheritance:r"), "{ud}");
+        assert!(ud.contains("*S-1-5-32-544:F"), "{ud}");
+        assert!(ud.contains("*S-1-5-18:F"), "{ud}");
+    }
+
+    #[test]
+    fn linux_network_config_is_meda_netplan() {
+        assert_eq!(
+            GuestOs::Linux.network_config("52:54:00:aa:bb:cc", "192.168.7"),
+            crate::network::guest_network_config("52:54:00:aa:bb:cc", "192.168.7")
+        );
+    }
+
+    #[test]
+    fn windows_network_config_sets_static_ip_by_mac_without_linux_keys() {
+        let nc = GuestOs::Windows.network_config("52:54:00:aa:bb:cc", "192.168.7");
+        assert!(nc.starts_with("version: 2\nethernets:\n"), "{nc}");
+        assert!(nc.contains("      macaddress: 52:54:00:aa:bb:cc\n"), "{nc}");
+        assert!(nc.contains("    addresses: [192.168.7.2/24]\n"), "{nc}");
+        assert!(nc.contains("    gateway4: 192.168.7.1\n"), "{nc}");
+        assert!(nc.contains("      addresses: [8.8.8.8, 1.1.1.1]\n"), "{nc}");
+        for linux_only in ["ens4", "accept-ra", "link-local"] {
+            assert!(!nc.contains(linux_only), "{linux_only} in {nc}");
+        }
     }
 
     #[test]

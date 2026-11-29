@@ -1708,7 +1708,7 @@ async fn run_instant_core(
                     .as_millis()
             ),
         };
-        let user_data_path = write_default_fast_user_data(config)?;
+        let user_data_path = write_default_fast_user_data(config, os)?;
         let inst_opts = RunOptions {
             vm_name: Some(&instance),
             registry: options.registry,
@@ -1739,7 +1739,7 @@ async fn run_instant_core(
         let _ = vm::delete(config, stale, true).await;
     }
     if !plan.ready {
-        let user_data_path = write_default_fast_user_data(config)?;
+        let user_data_path = write_default_fast_user_data(config, os)?;
         let tpl_opts = RunOptions {
             vm_name: Some(&template_name),
             registry: options.registry,
@@ -1966,8 +1966,14 @@ async fn wait_template_ssh(config: &Config, vm_name: &str) -> Result<()> {
 /// without shipping a file in $CWD. The content is embedded at build
 /// time from `test_data/fast-template-user-data.yaml`; the user's SSH
 /// public key is substituted in on first use.
-fn write_default_fast_user_data(config: &Config) -> Result<PathBuf> {
+fn write_default_fast_user_data(config: &Config, os: crate::guest::GuestOs) -> Result<PathBuf> {
     let key = crate::ssh::ensure_ssh_keypair(config)?;
+    if os == crate::guest::GuestOs::Windows {
+        let path = config.asset_dir.join("windows-user-data.yaml");
+        fs::create_dir_all(&config.asset_dir)?;
+        fs::write(&path, os.default_user_data(&key.public_key))?;
+        return Ok(path);
+    }
     const TEMPLATE: &str = include_str!("../test_data/fast-template-user-data.yaml");
     // Swap in the runtime SSH key. The template ships with a stub pubkey
     // that belongs to this host's ~/.meda/ssh dir; other hosts need
@@ -2132,22 +2138,7 @@ async fn run_from_local(
         fs::copy(path, vm_dir.join("user-data"))?;
     } else if !vm_dir.join("user-data").exists() {
         let keypair = crate::ssh::ensure_ssh_keypair(config)?;
-        let default_user_data = format!(
-            r#"#cloud-config
-users:
-  - name: cirun
-    sudo: ALL=(ALL) NOPASSWD:ALL
-    passwd: $6$ep7LxhhmhQHf.TiY$qPJVJQCnPMnyFdmD0ymP7CH2dos0awET8JlSzDqoiK6AOQwDpx8fCLJ1C5c7nvkVJbIpQCOalC8l2BGkRzogM.
-    lock_passwd: false
-    inactive: false
-    groups: sudo
-    shell: /bin/bash
-    ssh_authorized_keys:
-      - {}
-ssh_pwauth: true
-"#,
-            keypair.public_key
-        );
+        let default_user_data = os.default_user_data(&keypair.public_key);
         crate::util::write_string_to_file(&vm_dir.join("user-data"), &default_user_data)?;
     }
 
@@ -2170,7 +2161,7 @@ ssh_pwauth: true
 
     // Add network-config if it doesn't exist
     if !ci_dir.join("network-config").exists() {
-        let network_config = crate::network::guest_network_config(&mac, &subnet);
+        let network_config = os.network_config(&mac, &subnet);
         crate::util::write_string_to_file(&ci_dir.join("network-config"), &network_config)?;
     }
 

@@ -254,22 +254,7 @@ pub async fn create(
         fs::copy(path, vm_dir.join("user-data"))?;
     } else {
         let keypair = crate::ssh::ensure_ssh_keypair(config)?;
-        let default_user_data = format!(
-            r#"#cloud-config
-users:
-  - name: cirun
-    sudo: ALL=(ALL) NOPASSWD:ALL
-    passwd: $6$ep7LxhhmhQHf.TiY$qPJVJQCnPMnyFdmD0ymP7CH2dos0awET8JlSzDqoiK6AOQwDpx8fCLJ1C5c7nvkVJbIpQCOalC8l2BGkRzogM.
-    lock_passwd: false
-    inactive: false
-    groups: sudo
-    shell: /bin/bash
-    ssh_authorized_keys:
-      - {}
-ssh_pwauth: true
-"#,
-            keypair.public_key
-        );
+        let default_user_data = crate::guest::GuestOs::Linux.default_user_data(&keypair.public_key);
         write_string_to_file(&vm_dir.join("user-data"), &default_user_data)?;
     }
 
@@ -289,7 +274,7 @@ ssh_pwauth: true
     }
 
     // Create network-config
-    let network_config = crate::network::guest_network_config(&mac, &subnet);
+    let network_config = crate::guest::GuestOs::Linux.network_config(&mac, &subnet);
     write_string_to_file(&ci_dir.join("network-config"), &network_config)?;
 
     // Create cloud-init ISO
