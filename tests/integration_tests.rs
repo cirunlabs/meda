@@ -984,12 +984,10 @@ fn oldest_snapshot_time(vms: &std::path::Path) -> std::time::SystemTime {
 #[serial]
 fn test_cli_run_restored_clock() {
     let temp_dir = setup_test_env();
-    // Without the fix the guest is behind by the snapshot's age, so 15 s
-    // is unambiguous against the 2 s threshold below.
-    let wait: u64 = env::var("MEDA_TEST_CLOCK_WAIT_SECS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(15);
+    // Without the fix the guest is behind by the snapshot's age when its
+    // clock is read. Building the template's first clone already takes
+    // longer than this minimum, which is twice the 2 s threshold below.
+    let min_age = Duration::from_secs(4);
 
     meda_timed(&["create-image", "clock-test-image", "--json"]);
     // The first run builds and snapshots the template.
@@ -1005,11 +1003,11 @@ fn test_cli_run_restored_clock() {
     // Age counts from the template snapshot's write, so the first clone's
     // restore and delete above already count toward it.
     let snapshot_at = oldest_snapshot_time(&temp_dir.path().join("vms"));
-    let ready_at = snapshot_at + Duration::from_secs(wait);
-    if let Ok(left) = ready_at.duration_since(std::time::SystemTime::now()) {
+    if let Ok(left) = (snapshot_at + min_age).duration_since(std::time::SystemTime::now()) {
         info!(
-            "waiting {:.1} s more so the template snapshot is {wait} s old",
-            left.as_secs_f64()
+            "waiting {:.1} s more so the template snapshot is {} s old",
+            left.as_secs_f64(),
+            min_age.as_secs()
         );
         std::thread::sleep(left);
     }
@@ -1056,6 +1054,11 @@ fn test_cli_run_restored_clock() {
     let guest_clocksource = lines.next().unwrap_or("?").trim().to_string();
     let ntp_synchronized = lines.next().unwrap_or("?").trim().to_string();
     let offset = guest - sent;
+    let age = sent
+        - snapshot_at
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
 
     let vms = temp_dir.path().join("vms");
     let mut clocks = Vec::new();
@@ -1066,7 +1069,7 @@ fn test_cli_run_restored_clock() {
         }
     }
     info!(
-        "restored clock: offset={offset:.3} s after {wait} s; host clocksource={} kernel={} {}; guest clocksource={guest_clocksource} NTPSynchronized={ntp_synchronized}; snapshots: {}",
+        "restored clock: offset={offset:.3} s, snapshot {age:.1} s old; host clocksource={} kernel={} {}; guest clocksource={guest_clocksource} NTPSynchronized={ntp_synchronized}; snapshots: {}",
         host_fact(
             "cat",
             &["/sys/devices/system/clocksource/clocksource0/current_clocksource"]
@@ -1089,7 +1092,7 @@ fn test_cli_run_restored_clock() {
 
     assert!(
         offset.abs() <= 2.0,
-        "restored guest clock is off by {offset:.3} s (snapshot aged {wait} s)"
+        "restored guest clock is off by {offset:.3} s (snapshot {age:.1} s old)"
     );
 }
 
