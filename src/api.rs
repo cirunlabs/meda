@@ -29,7 +29,12 @@ pub struct AppState {
 }
 
 /// Create the main API router with all endpoints
-pub fn create_router(config: Arc<Config>, host: &str, port: u16) -> Router {
+pub fn create_router(
+    config: Arc<Config>,
+    host: &str,
+    port: u16,
+    policy: crate::admission::Policy,
+) -> Router {
     // When binding to 0.0.0.0, we want to allow the swagger UI to use the browser's current host
     // This way it will work whether accessed via localhost, VM IP, or any other accessible address
     let base_url = if host == "0.0.0.0" {
@@ -57,10 +62,18 @@ pub fn create_router(config: Arc<Config>, host: &str, port: u16) -> Router {
         budget.total_disk_gb,
         budget.reserve_disk_gb,
     );
+    if !policy.is_default() {
+        log::info!(
+            "admission policy: memory={:?} cpu_overcommit={} (vCPU budget {} before reserve)",
+            policy.memory,
+            policy.cpu_overcommit,
+            (f64::from(budget.total_cpu) * policy.cpu_overcommit).floor() as u32,
+        );
+    }
 
     let state = AppState {
         config,
-        admission: Admission::new(budget),
+        admission: Admission::with_policy(budget, policy),
     };
 
     Router::new()

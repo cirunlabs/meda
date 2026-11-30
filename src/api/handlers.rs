@@ -799,13 +799,22 @@ pub async fn run_from_image(
     // the next handler picks it up via `current_committed`; on failure
     // the reservation drops + slot is freed immediately. Either way no
     // counter slot leaks.
-    let reservation = match state.admission.try_reserve(&req, &committed) {
-        Ok(r) => r,
-        Err(denied) => {
-            log::warn!("admission denied: {}", denied.message());
-            return admission_denied_response(&denied);
-        }
+    // MemAvailable is read only when the operator chose to account by it.
+    let host_mem_available = match state.admission.policy.memory {
+        admission::MemoryAccounting::Available => crate::host_capacity::mem_available_gb(),
+        admission::MemoryAccounting::Declared => None,
     };
+    let reservation =
+        match state
+            .admission
+            .try_reserve_with_host(&req, &committed, host_mem_available)
+        {
+            Ok(r) => r,
+            Err(denied) => {
+                log::warn!("admission denied: {}", denied.message());
+                return admission_denied_response(&denied);
+            }
+        };
 
     let options = image::RunOptions {
         vm_name: request.name.as_deref(),

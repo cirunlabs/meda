@@ -22,6 +22,85 @@ use std::sync::{Arc, Mutex};
 const RESERVE_MEM_ENV: &str = "MEDA_RESERVE_MEM_GB";
 const RESERVE_CPU_ENV: &str = "MEDA_RESERVE_CPU";
 const RESERVE_DISK_ENV: &str = "MEDA_RESERVE_DISK_GB";
+const MEMORY_ACCOUNTING_ENV: &str = "MEDA_MEMORY_ACCOUNTING";
+const CPU_OVERCOMMIT_ENV: &str = "MEDA_CPU_OVERCOMMIT";
+
+/// How guest memory is counted against the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryAccounting {
+    /// Every running VM holds its full declared size (the default).
+    Declared,
+    /// Running VMs count by what the host really has left: MemAvailable
+    /// minus the memory reserve, minus VMs admitted but still starting.
+    /// For guests that hold only the memory they use.
+    Available,
+}
+
+/// Operator policy on top of the budget, from MEDA_MEMORY_ACCOUNTING and
+/// MEDA_CPU_OVERCOMMIT. The default is the strict no-overcommit decision.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Policy {
+    pub memory: MemoryAccounting,
+    /// Host CPUs are multiplied by this before the reserve; 1.0 = none.
+    pub cpu_overcommit: f64,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            memory: MemoryAccounting::Declared,
+            cpu_overcommit: 1.0,
+        }
+    }
+}
+
+impl Policy {
+    /// Read the policy from the environment. A bad value is a startup
+    /// error: silently falling back could overcommit a host the operator
+    /// meant to protect, or protect one they meant to fill.
+    pub fn from_env() -> Result<Self, String> {
+        Self::parse(
+            env::var(MEMORY_ACCOUNTING_ENV).ok().as_deref(),
+            env::var(CPU_OVERCOMMIT_ENV).ok().as_deref(),
+        )
+    }
+
+    pub fn parse(memory: Option<&str>, cpu_overcommit: Option<&str>) -> Result<Self, String> {
+        let memory = match memory.map(str::trim).unwrap_or("") {
+            "" | "declared" => MemoryAccounting::Declared,
+            "available" => MemoryAccounting::Available,
+            other => {
+                return Err(format!(
+                    "{MEMORY_ACCOUNTING_ENV}='{other}': expected 'declared' or 'available'"
+                ))
+            }
+        };
+        let cpu_overcommit = match cpu_overcommit.map(str::trim).unwrap_or("") {
+            "" => 1.0,
+            raw => match raw.parse::<f64>() {
+                Ok(f) if f.is_finite() && f >= 1.0 => f,
+                _ => {
+                    return Err(format!(
+                        "{CPU_OVERCOMMIT_ENV}='{raw}': expected a number of at least 1.0"
+                    ))
+                }
+            },
+        };
+        Ok(Self {
+            memory,
+            cpu_overcommit,
+        })
+    }
+
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Host CPUs after overcommit, floored.
+    fn total_cpu(&self, host_cpu: u32) -> u32 {
+        (f64::from(host_cpu) * self.cpu_overcommit).floor() as u32
+    }
+}
 
 /// Static host capacity + operator-set reserve. Built once at startup
 /// from `/proc/meminfo`, `nproc`, and `statvfs(~/.meda)`. Reserves come
@@ -60,15 +139,32 @@ pub struct VmRequest {
 #[derive(Debug, PartialEq, Eq)]
 #[allow(clippy::enum_variant_names)]
 pub enum AdmissionDenied {
-    MemExhausted { needed_gb: u64, available_gb: u64 },
-    CpuExhausted { needed: u32, available: u32 },
-    DiskExhausted { needed_gb: u64, available_gb: u64 },
+    MemExhausted {
+        needed_gb: u64,
+        available_gb: u64,
+    },
+    /// MEDA_MEMORY_ACCOUNTING=available: the VM would take the host below
+    /// its memory reserve.
+    MemBelowReserve {
+        needed_gb: u64,
+        available_gb: u64,
+        in_flight_gb: u64,
+        reserve_gb: u64,
+    },
+    CpuExhausted {
+        needed: u32,
+        available: u32,
+    },
+    DiskExhausted {
+        needed_gb: u64,
+        available_gb: u64,
+    },
 }
 
 impl AdmissionDenied {
     pub fn code(&self) -> &'static str {
         match self {
-            Self::MemExhausted { .. } => "MEM_EXHAUSTED",
+            Self::MemExhausted { .. } | Self::MemBelowReserve { .. } => "MEM_EXHAUSTED",
             Self::CpuExhausted { .. } => "CPU_EXHAUSTED",
             Self::DiskExhausted { .. } => "DISK_EXHAUSTED",
         }
@@ -79,6 +175,15 @@ impl AdmissionDenied {
                 needed_gb,
                 available_gb,
             } => format!("Memory exhausted: need {needed_gb} GiB, {available_gb} GiB available after reserve"),
+            Self::MemBelowReserve {
+                needed_gb,
+                available_gb,
+                in_flight_gb,
+                reserve_gb,
+            } => format!(
+                "Memory exhausted: need {needed_gb} GiB, host has {available_gb} GiB available, \
+                 {in_flight_gb} GiB held for VMs still starting, {reserve_gb} GiB reserve"
+            ),
             Self::CpuExhausted { needed, available } => format!(
                 "CPU exhausted: need {needed} vCPU, {available} vCPU available after reserve"
             ),
@@ -143,13 +248,20 @@ impl Budget {
 /// short: read in_flight, sum, decide, mutate in_flight, drop lock.
 pub struct Admission {
     pub budget: Budget,
+    pub policy: Policy,
     in_flight: Mutex<Committed>,
 }
 
 impl Admission {
+    #[cfg(test)]
     pub fn new(budget: Budget) -> Arc<Self> {
+        Self::with_policy(budget, Policy::default())
+    }
+
+    pub fn with_policy(budget: Budget, policy: Policy) -> Arc<Self> {
         Arc::new(Self {
             budget,
+            policy,
             in_flight: Mutex::new(Committed::default()),
         })
     }
@@ -168,20 +280,33 @@ impl Admission {
     /// Caller must pass `persistent_committed` — what's currently on
     /// disk from prior, already-spawned VMs. We add in-flight to it
     /// inside the lock to get the effective committed total.
+    #[cfg(test)]
     pub fn try_reserve(
         self: &Arc<Self>,
         req: &VmRequest,
         persistent_committed: &Committed,
     ) -> Result<Reservation, AdmissionDenied> {
+        self.try_reserve_with_host(req, persistent_committed, None)
+    }
+
+    /// `try_reserve` plus the host's current MemAvailable (GiB), which
+    /// only MEDA_MEMORY_ACCOUNTING=available reads; `None` there means
+    /// it could not be read and the request is denied.
+    pub fn try_reserve_with_host(
+        self: &Arc<Self>,
+        req: &VmRequest,
+        persistent_committed: &Committed,
+        host_mem_available_gb: Option<u64>,
+    ) -> Result<Reservation, AdmissionDenied> {
         let mut in_flight = self.in_flight.lock().expect("admission in_flight poisoned");
-        let effective = Committed {
-            mem_gb: persistent_committed.mem_gb.saturating_add(in_flight.mem_gb),
-            cpu: persistent_committed.cpu.saturating_add(in_flight.cpu),
-            disk_gb: persistent_committed
-                .disk_gb
-                .saturating_add(in_flight.disk_gb),
-        };
-        can_admit(req, &effective, &self.budget)?;
+        decide(
+            req,
+            persistent_committed,
+            &in_flight,
+            &self.budget,
+            &self.policy,
+            host_mem_available_gb,
+        )?;
         in_flight.mem_gb = in_flight.mem_gb.saturating_add(req.mem_gb);
         in_flight.cpu = in_flight.cpu.saturating_add(req.cpu);
         in_flight.disk_gb = in_flight.disk_gb.saturating_add(req.disk_gb);
@@ -211,6 +336,58 @@ impl Drop for Reservation {
             in_flight.mem_gb = in_flight.mem_gb.saturating_sub(self.req.mem_gb);
             in_flight.cpu = in_flight.cpu.saturating_sub(self.req.cpu);
             in_flight.disk_gb = in_flight.disk_gb.saturating_sub(self.req.disk_gb);
+        }
+    }
+}
+
+/// The admission decision under `policy`. `persistent` is what running
+/// VMs declared, `in_flight` what was admitted but is still starting.
+/// The default policy is exactly `can_admit` on their sum.
+pub fn decide(
+    req: &VmRequest,
+    persistent: &Committed,
+    in_flight: &Committed,
+    budget: &Budget,
+    policy: &Policy,
+    host_mem_available_gb: Option<u64>,
+) -> Result<(), AdmissionDenied> {
+    let effective = Committed {
+        mem_gb: persistent.mem_gb.saturating_add(in_flight.mem_gb),
+        cpu: persistent.cpu.saturating_add(in_flight.cpu),
+        disk_gb: persistent.disk_gb.saturating_add(in_flight.disk_gb),
+    };
+    if policy.is_default() {
+        return can_admit(req, &effective, budget);
+    }
+    let overcommitted = Budget {
+        total_cpu: policy.total_cpu(budget.total_cpu),
+        ..*budget
+    };
+    match policy.memory {
+        MemoryAccounting::Declared => can_admit(req, &effective, &overcommitted),
+        MemoryAccounting::Available => {
+            let available_gb = host_mem_available_gb.unwrap_or(0);
+            let room = available_gb
+                .saturating_sub(budget.reserve_mem_gb)
+                .saturating_sub(in_flight.mem_gb);
+            if host_mem_available_gb.is_none() || req.mem_gb > room {
+                return Err(AdmissionDenied::MemBelowReserve {
+                    needed_gb: req.mem_gb,
+                    available_gb,
+                    in_flight_gb: in_flight.mem_gb,
+                    reserve_gb: budget.reserve_mem_gb,
+                });
+            }
+            // Memory is settled; check CPU and disk as before.
+            let no_mem = VmRequest { mem_gb: 0, ..*req };
+            can_admit(
+                &no_mem,
+                &effective,
+                &Budget {
+                    total_mem_gb: u64::MAX,
+                    ..overcommitted
+                },
+            )
         }
     }
 }
@@ -640,5 +817,229 @@ mod tests {
         env::set_var("ADMISSION_TEST_BAD_U32", "-3");
         assert_eq!(env_u32("ADMISSION_TEST_BAD_U32", 4), 4);
         env::remove_var("ADMISSION_TEST_BAD_U32");
+    }
+
+    // ---- policy: MEDA_MEMORY_ACCOUNTING / MEDA_CPU_OVERCOMMIT ----
+
+    /// The decision as it was before policies existed (copied verbatim
+    /// from can_admit), used to prove the default policy is unchanged.
+    fn legacy_decision(r: &VmRequest, c: &Committed, b: &Budget) -> Result<(), AdmissionDenied> {
+        can_admit(r, c, b)
+    }
+
+    #[test]
+    fn default_policy_decides_exactly_as_before() {
+        let budgets = [
+            budget(98, 16, 400),
+            budget(8, 2, 40),
+            small_budget(),
+            budget(0, 0, 0),
+        ];
+        for b in budgets {
+            for mem in [0u64, 1, 4, 8, 16, 97, 200] {
+                for cpu in [0u32, 1, 2, 4, 16, 40] {
+                    for used in [0u64, 4, 12, 96] {
+                        let r = req(mem, cpu, 25);
+                        let c = Committed {
+                            mem_gb: used,
+                            cpu: (used / 4) as u32,
+                            disk_gb: used,
+                        };
+                        // MemAvailable is ignored by the default policy,
+                        // whatever it says.
+                        for avail in [None, Some(0), Some(1000)] {
+                            assert_eq!(
+                                decide(
+                                    &r,
+                                    &c,
+                                    &Committed::default(),
+                                    &b,
+                                    &Policy::default(),
+                                    avail
+                                ),
+                                legacy_decision(&r, &c, &b),
+                                "budget {b:?} req {r:?} committed {c:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn policy_defaults_when_unset_or_declared() {
+        assert_eq!(Policy::parse(None, None), Ok(Policy::default()));
+        assert_eq!(Policy::parse(Some(""), Some("")), Ok(Policy::default()));
+        assert_eq!(
+            Policy::parse(Some("declared"), Some("1.0")),
+            Ok(Policy::default())
+        );
+        assert!(Policy::default().is_default());
+    }
+
+    #[test]
+    fn policy_parses_available_and_overcommit() {
+        let p = Policy::parse(Some("available"), Some("2")).unwrap();
+        assert_eq!(p.memory, MemoryAccounting::Available);
+        assert_eq!(p.cpu_overcommit, 2.0);
+        assert!(!p.is_default());
+    }
+
+    #[test]
+    fn policy_rejects_bad_values_at_startup() {
+        for bad in ["0.5", "0", "-2", "abc", "NaN", "inf"] {
+            let err = Policy::parse(None, Some(bad)).unwrap_err();
+            assert!(err.contains("MEDA_CPU_OVERCOMMIT"), "{bad}: {err}");
+        }
+        let err = Policy::parse(Some("used"), None).unwrap_err();
+        assert!(err.contains("MEDA_MEMORY_ACCOUNTING"), "{err}");
+    }
+
+    #[test]
+    fn cpu_overcommit_multiplies_host_cpus_before_reserve() {
+        // 16 cpu x 2.0 = 32, reserve 1 -> 31 vCPU.
+        let b = budget(98, 16, 400);
+        let p = Policy {
+            memory: MemoryAccounting::Declared,
+            cpu_overcommit: 2.0,
+        };
+        let c = Committed::default();
+        assert!(decide(&req(1, 31, 1), &c, &Committed::default(), &b, &p, None).is_ok());
+        assert_eq!(
+            decide(&req(1, 32, 1), &c, &Committed::default(), &b, &p, None),
+            Err(AdmissionDenied::CpuExhausted {
+                needed: 32,
+                available: 31
+            })
+        );
+        // Fractions floor: 3 cpu x 1.5 = 4.5 -> 4, reserve 1 -> 3.
+        let p = Policy {
+            memory: MemoryAccounting::Declared,
+            cpu_overcommit: 1.5,
+        };
+        assert!(decide(
+            &req(1, 3, 1),
+            &c,
+            &Committed::default(),
+            &budget(98, 3, 400),
+            &p,
+            None
+        )
+        .is_ok());
+        assert!(decide(
+            &req(1, 4, 1),
+            &c,
+            &Committed::default(),
+            &budget(98, 3, 400),
+            &p,
+            None
+        )
+        .is_err());
+    }
+
+    fn available() -> Policy {
+        Policy {
+            memory: MemoryAccounting::Available,
+            cpu_overcommit: 1.0,
+        }
+    }
+
+    #[test]
+    fn available_memory_ignores_declared_sizes_of_running_vms() {
+        // 64 GiB declared by running VMs on a 64 GiB host, but they only
+        // use part of it: 20 GiB is available, reserve 1 -> an 8 GiB VM fits.
+        let b = budget(64, 64, 4000);
+        let running = Committed {
+            mem_gb: 64,
+            cpu: 8,
+            disk_gb: 100,
+        };
+        assert!(decide(
+            &req(8, 4, 50),
+            &running,
+            &Committed::default(),
+            &b,
+            &available(),
+            Some(20)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn available_memory_never_admits_below_the_reserve() {
+        let mut b = budget(64, 64, 4000);
+        b.reserve_mem_gb = 4;
+        let none = Committed::default();
+        // 12 available - 4 reserve = 8: an 8 GiB VM fits, a 9 GiB one does not.
+        assert!(decide(&req(8, 1, 1), &none, &none, &b, &available(), Some(12)).is_ok());
+        let denied = decide(&req(9, 1, 1), &none, &none, &b, &available(), Some(12)).unwrap_err();
+        assert_eq!(
+            denied,
+            AdmissionDenied::MemBelowReserve {
+                needed_gb: 9,
+                available_gb: 12,
+                in_flight_gb: 0,
+                reserve_gb: 4
+            }
+        );
+        assert_eq!(denied.code(), "MEM_EXHAUSTED");
+        let msg = denied.message();
+        assert!(
+            msg.contains("need 9 GiB")
+                && msg.contains("12 GiB available")
+                && msg.contains("4 GiB reserve"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn available_memory_counts_vms_still_starting() {
+        // A VM admitted moments ago is not in MemAvailable yet: its declared
+        // size is held back so a burst cannot overshoot.
+        let b = budget(64, 64, 4000);
+        let none = Committed::default();
+        let starting = Committed {
+            mem_gb: 8,
+            cpu: 2,
+            disk_gb: 10,
+        };
+        // 17 available - 1 reserve - 8 starting = 8.
+        assert!(decide(&req(8, 1, 1), &none, &starting, &b, &available(), Some(17)).is_ok());
+        assert!(decide(&req(9, 1, 1), &none, &starting, &b, &available(), Some(17)).is_err());
+    }
+
+    #[test]
+    fn available_memory_denies_when_meminfo_is_unreadable() {
+        let b = budget(64, 64, 4000);
+        let none = Committed::default();
+        assert!(decide(&req(1, 1, 1), &none, &none, &b, &available(), None).is_err());
+    }
+
+    #[test]
+    fn available_memory_burst_respects_reserve_through_try_reserve() {
+        let mut b = small_budget();
+        b.reserve_mem_gb = 2;
+        b.total_cpu = 64;
+        let a = Admission::with_policy(b, available());
+        let r = VmRequest {
+            mem_gb: 4,
+            cpu: 1,
+            disk_gb: 1,
+        };
+        // 18 available - 2 reserve = 16 -> four 4 GiB VMs, the fifth waits.
+        let held: Vec<_> = (0..4)
+            .map(|_| {
+                a.try_reserve_with_host(&r, &Committed::default(), Some(18))
+                    .expect("admit")
+            })
+            .collect();
+        assert!(a
+            .try_reserve_with_host(&r, &Committed::default(), Some(18))
+            .is_err());
+        drop(held);
+        assert!(a
+            .try_reserve_with_host(&r, &Committed::default(), Some(18))
+            .is_ok());
     }
 }
