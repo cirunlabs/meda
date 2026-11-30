@@ -1052,24 +1052,10 @@ fn test_cli_run_restored_clock() {
             break (session, stdout);
         }
         session.wait().unwrap();
-        if std::time::Instant::now() >= deadline {
-            // TEMPORARY diagnostics.
-            let vm = temp_dir.path().join("vms/clock-vm");
-            let cr = std::path::PathBuf::from(env::var("MEDA_ASSET_DIR").unwrap()).join("ch-remote");
-            let info = std::process::Command::new(&cr)
-                .args(["--api-socket", vm.join("api.sock").to_str().unwrap(), "info"])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).replace(char::is_whitespace, ""));
-            let info = info.unwrap_or_default();
-            let at = info.find("\"state\"").unwrap_or(0);
-            error!("ch-remote info state: {}", &info[at..(at + 30).min(info.len())]);
-            for f in ["ch.log", "ch.err"] {
-                let body = std::fs::read_to_string(vm.join(f)).unwrap_or_default();
-                let tail: Vec<&str> = body.lines().rev().take(15).collect();
-                error!("{f}: {}", tail.join(" | "));
-            }
-            panic!("ssh to {ip} never succeeded");
-        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ssh to {ip} never succeeded"
+        );
         std::thread::sleep(Duration::from_millis(200));
     };
     let sent = unix_now();
