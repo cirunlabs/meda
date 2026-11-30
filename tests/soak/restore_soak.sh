@@ -90,10 +90,23 @@ collect() {
     echo "== netns addrs/routes"; sudo ip netns exec "$ns" ip addr; sudo ip netns exec "$ns" ip route
     echo "== sysctl"; sysctl net.ipv4.ip_forward net.ipv4.conf.all.rp_filter "net.ipv4.conf.$vh.rp_filter" 2>&1
     echo "== docker"; systemctl show docker -p ActiveState -p ActiveEnterTimestamp 2>&1
-    echo "== ssh -v from host"
+    echo "== offloads"; sudo ip netns exec "$ns" ethtool -k "$tap" 2>&1 | grep -E 'offload|checksum|segmentation' | grep -v fixed
+    echo "== ssh -v from host, with a capture on the tap"
+    sudo ip netns exec "$ns" timeout 20 tcpdump -nni "$tap" -s 200 -w "$dest/tap.pcap" tcp port 22 >/dev/null 2>&1 &
+    local cap=$!
+    sleep 1
     timeout 15 ssh -v -i "$HOME/.meda/ssh/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes \
       -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 \
-      "cirun@$nsip" true 2>&1 | tail -25
+      "cirun@$nsip" true 2>&1 | grep -v 'Reading configuration\|Applying options'
+    echo "ssh exit ${PIPESTATUS[0]}"
+    sudo kill -INT "$cap" 2>/dev/null; sleep 1
+    echo "== capture on tap (host -> guest via DNAT)"
+    sudo tcpdump -nnr "$dest/tap.pcap" -tt 2>&1 | head -60
+    echo "== ssh -v from inside the netns straight to $ip (no NAT)"
+    sudo ip netns exec "$ns" timeout 15 ssh -v -i "$HOME/.meda/ssh/id_ed25519" -o IdentitiesOnly=yes \
+      -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 \
+      "cirun@$ip" true 2>&1 | grep -v 'Reading configuration\|Applying options'
+    echo "ssh exit ${PIPESTATUS[0]}"
   } > "$dest/host-net.txt" 2>&1
   sudo iptables-save > "$dest/iptables-save.txt" 2>&1
   sudo nft list ruleset > "$dest/nft-ruleset.txt" 2>&1

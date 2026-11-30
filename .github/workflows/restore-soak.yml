@@ -9,10 +9,10 @@ on:
     inputs:
       rounds:
         description: Templates built per job
-        default: "4"
+        default: "12"
       per_round:
         description: Restores per template
-        default: "10"
+        default: "2"
   push:
     branches: ["investigate/**"]
 
@@ -37,7 +37,7 @@ jobs:
         run: |
           install() {
             sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-              qemu-utils genisoimage iptables jq sshpass
+              qemu-utils genisoimage iptables jq sshpass tcpdump ethtool
           }
           install || { sudo apt-get update -qq && install; }
 
@@ -78,8 +78,8 @@ jobs:
       - name: Soak
         env:
           MEDA: ${{ env.CARGO_TARGET_DIR }}/debug/meda
-          ROUNDS: ${{ inputs.rounds || '4' }}
-          PER_ROUND: ${{ inputs.per_round || '10' }}
+          ROUNDS: ${{ inputs.rounds || '12' }}
+          PER_ROUND: ${{ inputs.per_round || '2' }}
           MEDA_ASSET_DIR: /dev/shm/soak-assets
           MEDA_VM_DIR: /tmp/soak-vms
           MEDA_CPUS: "1"
