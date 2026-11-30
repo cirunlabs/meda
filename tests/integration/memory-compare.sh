@@ -34,6 +34,11 @@ SAMPLES=$(mktemp)
 
 cleanup() {
   local status=$?
+  if ((status != 0)); then
+    for f in "$VM_ROOT"/__tpl_*/ch.log "$VM_ROOT"/__tpl_*/ch.err; do
+      [[ -f "$f" ]] && { echo "=== $f"; tail -30 "$f"; }
+    done
+  fi
   for vm in $("$MEDA" list --json 2>/dev/null | jq -r '.[]?.name // empty' | grep '^mem-' || true); do
     if ((status != 0)); then
       for f in "$VM_ROOT/$vm"/ch.log "$VM_ROOT/$vm"/ch.err; do
