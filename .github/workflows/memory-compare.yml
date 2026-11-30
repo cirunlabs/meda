@@ -1,7 +1,7 @@
 name: VM memory comparison
 
 # Benchmarks host memory and boot/restore times of Linux VMs for this
-# branch against main (tests/integration/memory-compare.sh), one runner
+# branch against main and v0.5.2 (tests/integration/memory-compare.sh), one runner
 # per leg. Informational: it reports numbers and never gates a merge.
 
 on:
@@ -34,6 +34,9 @@ jobs:
           - leg: head
           - leg: main
             ref: main
+          # The release production hosts run.
+          - leg: v0.5.2
+            ref: v0.5.2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
