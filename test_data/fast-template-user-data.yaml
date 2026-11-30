@@ -20,3 +20,25 @@ runcmd:
   # restore). cloud-init still completes THIS boot, then short-
   # circuits via the touch-file.
   - [touch, /etc/cloud/cloud-init.disabled]
+
+# DIAGNOSTIC (restore soak only): sshd debug logs, and every 3 s the state
+# of each sshd process and its recent log lines on the serial console, so
+# a restored guest whose sshd stops answering shows where it waits.
+bootcmd:
+  - |
+    cat > /usr/local/sbin/soak-diag <<'DIAG'
+    #!/bin/sh
+    exec > /dev/ttyS0 2>&1
+    while :; do
+      echo "== soak-diag uptime=$(cut -d' ' -f1 /proc/uptime) wall=$(date +%s)"
+      for p in $(pgrep -x sshd); do
+        echo "-- sshd $p state=$(awk '/^State/{print $2}' /proc/$p/status) wchan=$(cat /proc/$p/wchan) cmd=$(tr '\0' ' ' < /proc/$p/cmdline)"
+        sed 's/^/   /' /proc/$p/stack
+      done
+      journalctl -u ssh.service --since=-4s --no-pager -o short-monotonic | tail -15
+      sleep 3
+    done
+    DIAG
+    chmod +x /usr/local/sbin/soak-diag
+    echo 'LogLevel DEBUG3' > /etc/ssh/sshd_config.d/99-soak-debug.conf
+    systemd-run --unit=soak-diag /usr/local/sbin/soak-diag
