@@ -193,6 +193,9 @@ jobs:
       # test_cli_run_restored_clock keeps the image and template it builds
       # under fixed paths; caching them lets later runs restore a snapshot
       # hours or days old without building one and waiting for it to age.
+      # The VM dir path stays short: a template's API socket path under it
+      # must fit the 108-byte Unix socket limit. The key differs from the
+      # names of earlier caches that lacked the image store.
       - name: Restore restored-clock template
         if: matrix.group == 'vm-restored-clock'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -202,7 +205,7 @@ jobs:
             /dev/shm/assets-restored-clock/images
             /dev/shm/assets-restored-clock/store
             ~/.meda/ssh
-          key: meda-clock-template-v3-${{ hashFiles('test_data/fast-template-user-data.yaml') }}-${{ steps.assets-key.outputs.key }}
+          key: meda-restored-clock-image-template-${{ hashFiles('test_data/fast-template-user-data.yaml') }}-${{ steps.assets-key.outputs.key }}
 
       - uses: ./.github/actions/rust
         with:
