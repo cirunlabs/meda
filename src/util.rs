@@ -476,7 +476,9 @@ pub fn ch_start_wait(vm_dir: &Path, timeout: Duration) -> String {
         r#"ch_pid="$(cat "{vmdir}/pid" 2>/dev/null)"
 # Time since boot in centiseconds: unlike the wall clock, it never jumps.
 ch_now() {{ local up; read -r up _ < /proc/uptime; echo $(( 10#${{up/./}} )); }}
-ch_deadline=$(( $(ch_now) + {timeout_cs} ))
+# The start reading is truncated by up to 1 cs, so add 1 cs: never give up
+# before the full timeout has passed.
+ch_deadline=$(( $(ch_now) + {timeout_cs} + 1 ))
 until [ -S "{vmdir}/api.sock" ]; do
   if [ -z "$ch_pid" ] || [ ! -d "/proc/$ch_pid" ]; then
     echo "ERROR: Cloud Hypervisor exited during start. Check log: {vmdir}/ch.log" >&2
