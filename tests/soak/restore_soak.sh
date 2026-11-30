@@ -135,6 +135,8 @@ for round in $(seq "$ROUNDS"); do
   # A fresh image, so a fresh template, each round: the first restore
   # after a build is one of the cases seen failing.
   IMAGE="soak-image-$round"
+  sudo nft list ruleset > "$OUT/nft-round-$round.txt" 2>&1
+  ip route > "$OUT/routes-round-$round.txt" 2>&1
   "$MEDA" create-image "$IMAGE" --json > "$OUT/create-image-$round.json" 2> "$OUT/create-image-$round.err" || exit 1
   for i in $(seq "$PER_ROUND"); do
     vm="r${round}-${i}"
