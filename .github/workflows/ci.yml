@@ -190,6 +190,19 @@ jobs:
           path: ${{ env.SEED_DIR }}
           key: ${{ steps.assets-key.outputs.key }}
 
+      # test_cli_run_restored_clock keeps the image and template it builds
+      # under fixed paths; caching them lets later runs restore a snapshot
+      # hours or days old without building one and waiting for it to age.
+      - name: Restore restored-clock template
+        if: matrix.group == 'vm-restored-clock'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/clock-vms
+            /dev/shm/assets-restored-clock/images
+            ~/.meda/ssh
+          key: meda-clock-template-${{ hashFiles('test_data/fast-template-user-data.yaml') }}-${{ steps.assets-key.outputs.key }}
+
       - uses: ./.github/actions/rust
         with:
           kind: test
@@ -220,7 +233,14 @@ jobs:
       - name: Run integration tests (${{ matrix.group }})
         env:
           MEDA_TEST_SEED_ASSETS: ${{ matrix.seed && env.SEED_DIR || '' }}
+          MEDA_TEST_CLOCK_VM_DIR: ${{ matrix.group == 'vm-restored-clock' && format('{0}/clock-vms', runner.temp) || '' }}
         run: cargo test --test integration_tests -- ${{ matrix.tests }} --nocapture
+
+      # cloud-hypervisor ran as root and wrote some of the files the cache
+      # step saves at the end of the job.
+      - name: Let the cache read the restored-clock template
+        if: matrix.group == 'vm-restored-clock'
+        run: sudo chown -R "$USER" "$RUNNER_TEMP/clock-vms" /dev/shm/assets-restored-clock ~/.meda
 
       - name: Debug on test failure
         if: failure()
