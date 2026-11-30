@@ -1025,22 +1025,36 @@ fn test_cli_run_restored_clock() {
     // The guest reads its clock right after a line from the host arrives,
     // so the host time at sending is the reference, free of SSH setup time.
     let key = std::path::PathBuf::from(env::var("HOME").unwrap()).join(".meda/ssh/id_ed25519");
-    let mut session = std::process::Command::new("ssh")
-        .arg("-i")
-        .arg(&key)
-        .args(["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes"])
-        .args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"])
-        .args(["-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5"])
-        .arg(format!("cirun@{ip}"))
-        .arg("echo ready; read x; date +%s.%N; cat /sys/devices/system/clocksource/clocksource0/current_clocksource; timedatectl show -p NTPSynchronized --value")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdout = std::io::BufReader::new(session.stdout.take().unwrap());
-    let mut ready = String::new();
-    std::io::BufRead::read_line(&mut stdout, &mut ready).unwrap();
-    assert_eq!(ready.trim(), "ready", "ssh to {ip} failed");
+    // Retried until sshd answers, so a broken restore fails on its clock
+    // offset rather than on a connection that came too early.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let (mut session, mut stdout) = loop {
+        let mut session = std::process::Command::new("ssh")
+            .arg("-i")
+            .arg(&key)
+            .args(["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes"])
+            .args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"])
+            .args(["-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5"])
+            .arg(format!("cirun@{ip}"))
+            .arg("echo ready; read x; date +%s.%N; cat /sys/devices/system/clocksource/clocksource0/current_clocksource; timedatectl show -p NTPSynchronized --value")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdout = std::io::BufReader::new(session.stdout.take().unwrap());
+        let mut ready = String::new();
+        std::io::BufRead::read_line(&mut stdout, &mut ready).unwrap();
+        if ready.trim() == "ready" {
+            break (session, stdout);
+        }
+        session.wait().unwrap();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ssh to {ip} never succeeded"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
     let sent = unix_now();
     std::io::Write::write_all(&mut session.stdin.take().unwrap(), b"go\n").unwrap();
     let mut out = String::new();
