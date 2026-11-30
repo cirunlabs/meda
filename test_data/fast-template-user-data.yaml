@@ -41,4 +41,4 @@ bootcmd:
     DIAG
     chmod +x /usr/local/sbin/soak-diag
     echo 'LogLevel DEBUG3' > /etc/ssh/sshd_config.d/99-soak-debug.conf
-    systemd-run --unit=soak-diag /usr/local/sbin/soak-diag
+    systemd-run --no-block --unit=soak-diag /usr/local/sbin/soak-diag
