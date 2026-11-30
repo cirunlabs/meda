@@ -198,7 +198,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            ${{ runner.temp }}/clock-vms
+            /tmp/meda-clock
             /dev/shm/assets-restored-clock/images
             ~/.meda/ssh
           key: meda-clock-template-${{ hashFiles('test_data/fast-template-user-data.yaml') }}-${{ steps.assets-key.outputs.key }}
@@ -233,14 +233,14 @@ jobs:
       - name: Run integration tests (${{ matrix.group }})
         env:
           MEDA_TEST_SEED_ASSETS: ${{ matrix.seed && env.SEED_DIR || '' }}
-          MEDA_TEST_CLOCK_VM_DIR: ${{ matrix.group == 'vm-restored-clock' && format('{0}/clock-vms', runner.temp) || '' }}
+          MEDA_TEST_CLOCK_VM_DIR: ${{ matrix.group == 'vm-restored-clock' && '/tmp/meda-clock' || '' }}
         run: cargo test --test integration_tests -- ${{ matrix.tests }} --nocapture
 
       # cloud-hypervisor ran as root and wrote some of the files the cache
       # step saves at the end of the job.
       - name: Let the cache read the restored-clock template
         if: matrix.group == 'vm-restored-clock'
-        run: sudo chown -R "$USER" "$RUNNER_TEMP/clock-vms" /dev/shm/assets-restored-clock ~/.meda
+        run: sudo chown -R "$USER" /tmp/meda-clock /dev/shm/assets-restored-clock ~/.meda
 
       - name: Debug on test failure
         if: failure()
