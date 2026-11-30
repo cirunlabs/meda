@@ -15,7 +15,6 @@ OUT="${1:?usage: restore_soak.sh <out-dir>}"
 MEDA="${MEDA:-meda}"
 ROUNDS="${ROUNDS:-4}"
 PER_ROUND="${PER_ROUND:-10}"
-IMAGE=soak-image
 mkdir -p "$OUT"
 RESULTS="$OUT/results.tsv"
 printf 'round\tindex\tvm\tresult\trun_s\tping_s\ttcp22_s\tbanner_s\tstate\n' > "$RESULTS"
@@ -84,16 +83,26 @@ collect() {
 }
 
 echo "host: $(uname -r) $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)" | tee "$OUT/host.txt"
-"$MEDA" create-image "$IMAGE" --json > "$OUT/create-image.json" 2> "$OUT/create-image.err" || exit 1
+
+# Logs of every template dir, for a run that failed before any restore.
+collect_templates() {
+  local dest=$1
+  for d in "$MEDA_VM_DIR"/__tpl_*; do
+    [ -d "$d" ] || continue
+    mkdir -p "$dest/$(basename "$d")"
+    for f in ch.log ch.err start.sh pid tapdev subnet; do
+      [ -f "$d/$f" ] && sudo cp "$d/$f" "$dest/$(basename "$d")/" 2>/dev/null
+    done
+  done
+}
 
 fails=0
 total=0
 for round in $(seq "$ROUNDS"); do
-  # A fresh template each round: the first restore after a build is
-  # one of the cases seen failing.
-  for d in "$MEDA_VM_DIR"/__tpl_*; do
-    [ -d "$d" ] && "$MEDA" delete "$(basename "$d")" --json >/dev/null 2>&1
-  done
+  # A fresh image, so a fresh template, each round: the first restore
+  # after a build is one of the cases seen failing.
+  IMAGE="soak-image-$round"
+  "$MEDA" create-image "$IMAGE" --json > "$OUT/create-image-$round.json" 2> "$OUT/create-image-$round.err" || exit 1
   for i in $(seq "$PER_ROUND"); do
     vm="r${round}-${i}"
     vm_dir="$MEDA_VM_DIR/$vm"
@@ -104,8 +113,14 @@ for round in $(seq "$ROUNDS"); do
       > "$OUT/$vm.out" 2> "$OUT/$vm.meda.log"
     rc=$?
     run_s=$(since "$t0")
+    # A run that failed fast never got a guest to watch.
+    if [ "$rc" -ne 0 ] && [ "${run_s%.*}" -lt 10 ]; then
+      kill "$mon" 2>/dev/null
+      printf -- '-\t-\t-\n' > "$OUT/$vm.monitor"
+      collect_templates "$OUT/fail-$vm-templates"
+    fi
     state=$(sudo "$MEDA_ASSET_DIR/ch-remote" --api-socket "$vm_dir/api.sock" info 2>/dev/null | jq -r .state 2>/dev/null)
-    wait "$mon"
+    wait "$mon" 2>/dev/null
     IFS=$'\t' read -r ping tcp banner < "$OUT/$vm.monitor"
     total=$((total + 1))
     if [ "$rc" -eq 0 ]; then
@@ -121,5 +136,20 @@ for round in $(seq "$ROUNDS"); do
       "$ping" "$tcp" "$banner" "${state:--}" | tee -a "$RESULTS"
     "$MEDA" delete "$vm" --json >/dev/null 2>&1
   done
+  # Free this round's template and image (a 3 GB disk copy in /dev/shm),
+  # except in the last round, which the rebuild check below reuses.
+  if [ "$round" -lt "$ROUNDS" ]; then
+    for d in "$MEDA_VM_DIR"/__tpl_*; do
+      [ -d "$d" ] && "$MEDA" delete "$(basename "$d")" --json >/dev/null 2>&1
+    done
+    "$MEDA" rmi "$IMAGE" --force --json >/dev/null 2>&1
+  fi
 done
 echo "restores: $total failures: $fails" | tee "$OUT/summary.txt"
+
+# Deleting a template and building it again: seen failing at start.
+tpl=$(basename "$(ls -d "$MEDA_VM_DIR"/__tpl_* | head -1)")
+"$MEDA" delete "$tpl" --json > "$OUT/rebuild-delete.out" 2>&1
+RUST_LOG=meda=info "$MEDA" run "$IMAGE:latest" --name rebuild-check --json > "$OUT/rebuild.out" 2> "$OUT/rebuild.meda.log"
+echo "template rebuild after delete: exit $?" | tee -a "$OUT/summary.txt"
+collect_templates "$OUT/rebuild-templates"
