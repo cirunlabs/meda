@@ -9,6 +9,28 @@ pub struct SshKeyPair {
     pub public_key: String,
 }
 
+/// `ssh` running `script` in the guest at `host` as meda's `cirun` user
+/// with meda's key, without prompts or host-key checks (each VM's host key
+/// is new), giving up on a dead connection within a few seconds.
+pub fn guest_command(config: &Config, host: &str, script: &str) -> Command {
+    let mut ssh = Command::new("ssh");
+    ssh.arg("-i").arg(config.ssh_dir().join("id_ed25519"));
+    for opt in [
+        "IdentitiesOnly=yes",
+        "BatchMode=yes",
+        "StrictHostKeyChecking=no",
+        "UserKnownHostsFile=/dev/null",
+        "LogLevel=ERROR",
+        "ConnectTimeout=2",
+        "ServerAliveInterval=2",
+        "ServerAliveCountMax=2",
+    ] {
+        ssh.args(["-o", opt]);
+    }
+    ssh.arg(format!("cirun@{host}")).arg(script);
+    ssh
+}
+
 /// Ensures an ED25519 SSH keypair exists at ~/.meda/ssh/id_ed25519.
 /// Generates one if not present. Returns the key paths and public key content.
 pub fn ensure_ssh_keypair(config: &Config) -> Result<SshKeyPair> {

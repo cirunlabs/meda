@@ -1686,6 +1686,10 @@ async fn run_instant_core(
         };
         run_from_local(config, &image_ref, &local, tpl_opts, true).await?;
         wait_template_ssh(config, &template_name).await?;
+        // A snapshot taken mid boot can catch a disk request in flight,
+        // which hangs every VM restored from it; snapshot() refuses such
+        // a snapshot, and an idle guest makes one unlikely to begin with.
+        crate::guest_idle::wait_idle(config, &vm::get_vm_ip(config, &template_name)?)?;
         crate::snapshot::snapshot(config, &template_name, true).await?;
         vm::stop(config, &template_name, true).await?;
     }

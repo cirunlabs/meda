@@ -32,24 +32,9 @@ const GUEST_SCRIPT: &str = "sudo -n sh -c 'echo ready; read t; date -u -s \"$t\"
 /// to the host's, over SSH as meda's `cirun` user with meda's key. Retries
 /// until the guest's sshd answers; fails after [`STEP_TIMEOUT`].
 pub fn step(config: &Config, host: &str) -> Result<()> {
-    let key = config.ssh_dir().join("id_ed25519");
     let deadline = Instant::now() + STEP_TIMEOUT;
     loop {
-        let mut ssh = Command::new("ssh");
-        ssh.arg("-i").arg(&key);
-        for opt in [
-            "IdentitiesOnly=yes",
-            "BatchMode=yes",
-            "StrictHostKeyChecking=no",
-            "UserKnownHostsFile=/dev/null",
-            "LogLevel=ERROR",
-            "ConnectTimeout=2",
-            "ServerAliveInterval=2",
-            "ServerAliveCountMax=2",
-        ] {
-            ssh.args(["-o", opt]);
-        }
-        ssh.arg(format!("cirun@{host}")).arg(GUEST_SCRIPT);
+        let ssh = crate::ssh::guest_command(config, host, GUEST_SCRIPT);
         match send_time(ssh) {
             Ok(()) => return Ok(()),
             Err(e) if Instant::now() >= deadline => {
