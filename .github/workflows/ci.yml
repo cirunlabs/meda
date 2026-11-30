@@ -6,7 +6,9 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    # integration/windows-memory: temporary, so the integration branch gets
+    # CI without a pull request. Drop before merging to main.
+    branches: ["main", "integration/windows-memory"]
   pull_request:
     branches: ["main"]
   workflow_call:
