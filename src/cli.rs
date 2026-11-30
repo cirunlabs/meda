@@ -168,8 +168,17 @@ pub enum Commands {
         org: Option<String>,
 
         /// Create from existing VM instead of base image
-        #[arg(long)]
+        #[arg(long, conflicts_with = "from_disk")]
         from_vm: Option<String>,
+
+        /// Import a raw disk image file (e.g. a Windows disk installed
+        /// with QEMU) instead of the Ubuntu base image
+        #[arg(long)]
+        from_disk: Option<std::path::PathBuf>,
+
+        /// Guest OS of the disk given with --from-disk
+        #[arg(long, value_enum, default_value_t = crate::guest::GuestOs::Linux, requires = "from_disk")]
+        os: crate::guest::GuestOs,
     },
 
     /// Run a VM from an image — classic cold-boot path (~27s). Use
@@ -222,6 +231,17 @@ pub enum Commands {
         /// Skip the auto-template fast path and cold-boot as before.
         #[arg(long)]
         cold: bool,
+
+        /// Root disk format. `raw` copies the image's base disk instead
+        /// of layering a qcow2 overlay on it, and always cold-boots.
+        #[arg(long, value_enum, default_value_t = crate::util::DiskFormat::Qcow2)]
+        disk_format: crate::util::DiskFormat,
+
+        /// Windows only: log `cirun` in automatically at boot, with a
+        /// fresh random password for this VM, for runners that need an
+        /// interactive desktop session. Always cold-boots.
+        #[arg(long)]
+        windows_autologon: bool,
 
         /// After the VM is ready, exec into it with ssh. The VM
         /// keeps running after you exit the shell; clean it up

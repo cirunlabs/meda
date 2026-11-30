@@ -105,7 +105,33 @@ impl NetnsSpec {
 ///
 /// All sudo'd work is folded into a single `sudo bash -c` so per-VM
 /// fork cost is ~1 sudo round-trip, not ~15.
+/// Set to `1` to make [`create`] refuse a netns that already exists
+/// instead of reusing it. For running a second meda next to a live one
+/// on a shared host: netns names are global, and reusing another
+/// install's netns would wire this VM into that install's VM.
+pub const NETNS_MUST_BE_NEW_ENV: &str = "MEDA_NETNS_MUST_BE_NEW";
+
+/// Where `ip netns` keeps named network namespaces.
+const NETNS_RUN_DIR: &str = "/var/run/netns";
+
+/// Why `spec`'s netns may not be created, or None. `netns_dir` is where
+/// named netns live; `must_be_new` is [`NETNS_MUST_BE_NEW_ENV`].
+fn reuse_blocker(spec: &NetnsSpec, netns_dir: &Path, must_be_new: bool) -> Option<String> {
+    if must_be_new && netns_dir.join(&spec.netns).exists() {
+        return Some(format!(
+            "netns {} already exists and {NETNS_MUST_BE_NEW_ENV}=1 forbids reusing it",
+            spec.netns
+        ));
+    }
+    None
+}
+
 pub fn create(spec: &NetnsSpec, guest_subnet: &str, tap_name: &str) -> Result<()> {
+    let must_be_new = std::env::var(NETNS_MUST_BE_NEW_ENV).as_deref() == Ok("1");
+    if let Some(reason) = reuse_blocker(spec, Path::new(NETNS_RUN_DIR), must_be_new) {
+        return Err(crate::error::Error::Other(reason));
+    }
+
     // Make sure the shared host-wide rules (ip_forward, MASQUERADE
     // for 10.99.0.0/16) exist before we wire this VM. Idempotent +
     // flock-guarded, so concurrent `meda run`s from a clean host
@@ -254,6 +280,18 @@ iptables -w -t nat -C POSTROUTING -s 10.99.0.0/16 ! -d 10.99.0.0/16 -j MASQUERAD
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_netns_is_refused_only_when_it_must_be_new() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = NetnsSpec::for_vm("w-qcow2");
+        assert_eq!(reuse_blocker(&spec, tmp.path(), true), None);
+
+        fs::write(tmp.path().join(&spec.netns), "").unwrap();
+        let reason = reuse_blocker(&spec, tmp.path(), true).unwrap();
+        assert!(reason.contains(&spec.netns), "{reason}");
+        assert_eq!(reuse_blocker(&spec, tmp.path(), false), None);
+    }
 
     #[test]
     fn spec_fits_ifname_limit() {

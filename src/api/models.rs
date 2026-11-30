@@ -105,8 +105,12 @@ pub struct ImageInfo {
     pub registry: String,
     /// Image size
     pub size: String,
+    /// Organization / namespace
+    pub org: String,
     /// Creation timestamp
     pub created: String,
+    /// Guest OS: `linux` or `windows`
+    pub os: String,
 }
 
 /// Request to create a new image
@@ -241,7 +245,9 @@ impl From<crate::image::ImageInfo> for ImageInfo {
             tag: image_info.tag,
             registry: image_info.registry,
             size: image_info.size,
+            org: image_info.org,
             created: image_info.created,
+            os: image_info.os,
         }
     }
 }

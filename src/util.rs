@@ -281,6 +281,23 @@ pub fn write_string_to_file(path: &Path, content: &str) -> Result<()> {
     fs::write(path, content).map_err(Error::Io)
 }
 
+/// Write `content` to `path` readable and writable by the owner only
+/// (mode 0600), for files holding a secret such as a VM's password.
+pub fn write_private_file(path: &Path, content: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    // `mode` applies only when the file is created; narrow an existing one.
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(content.as_bytes())?;
+    Ok(())
+}
+
 /// Build the cloud-hypervisor `--memory` and `--balloon` flags for a VM.
 ///
 /// VFIO device passthrough requires the guest RAM to be shared (mmap
@@ -347,14 +364,81 @@ pub fn cpus_flag_value<T: std::fmt::Display>(boot: T, has_devices: bool) -> Stri
     }
 }
 
-/// Build the cloud-hypervisor `--disk` flag for a VM's rootfs and cloud-init
-/// ISO. Every disk names its `image_type`: cloud-hypervisor v54+ refuses to
-/// start without it. Shared by the VM and image start-script builders.
-pub fn disk_flags(vm_dir: &Path) -> String {
-    let d = vm_dir.display();
-    format!(
-        "--disk path={d}/rootfs.qcow2,image_type=qcow2,backing_files=on path=\"{d}/ci.iso\",image_type=raw"
-    )
+/// Parse a disk size as meda's CLI takes it (`10G`, `5120M`, `40g`,
+/// `1T`, or plain bytes) into bytes. Units are binary (1G = 2^30).
+pub fn parse_size_bytes(size: &str) -> Option<u64> {
+    let size = size.trim();
+    let (num, shift) = match size.chars().last()?.to_ascii_uppercase() {
+        'K' => (&size[..size.len() - 1], 10),
+        'M' => (&size[..size.len() - 1], 20),
+        'G' => (&size[..size.len() - 1], 30),
+        'T' => (&size[..size.len() - 1], 40),
+        _ => (size, 0),
+    };
+    num.parse::<u64>().ok()?.checked_mul(1u64 << shift)
+}
+
+/// The size to grow a VM's root disk to, given the requested size and the
+/// base disk's size in bytes. Never smaller than the base: a qcow2 overlay
+/// smaller than its backing file cuts off the end of the disk (a 10G
+/// overlay over a 40G Windows image cannot boot), and raw resize refuses
+/// to shrink. None means keep the base size.
+pub fn grow_only_size(requested: Option<&str>, base_bytes: u64) -> Option<String> {
+    let requested = requested?;
+    match parse_size_bytes(requested) {
+        Some(bytes) if bytes <= base_bytes => None,
+        _ => Some(requested.to_string()),
+    }
+}
+
+/// How a VM's root disk is stored in its VM dir.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum DiskFormat {
+    /// `rootfs.qcow2`, an overlay whose backing file is the image's raw
+    /// base disk. Instant to create; only written blocks take space.
+    #[default]
+    Qcow2,
+    /// `rootfs.raw`, a full sparse copy of the base disk. Cloud
+    /// Hypervisor's Windows guide documents only raw disks, so this is
+    /// the fallback if qcow2 overlays turn out not to work for Windows.
+    /// Cold boot only: the template/clone fast path layers qcow2 overlays.
+    Raw,
+}
+
+impl DiskFormat {
+    /// Create the VM's root disk in `vm_dir` from the raw `base` disk.
+    /// `size` grows the virtual disk; the guest extends its own partition.
+    pub fn create_rootfs(self, base: &Path, vm_dir: &Path, size: Option<&str>) -> Result<()> {
+        match self {
+            DiskFormat::Qcow2 => create_qcow2_overlay(base, &vm_dir.join("rootfs.qcow2"), size),
+            DiskFormat::Raw => {
+                let rootfs = vm_dir.join("rootfs.raw");
+                copy_sparse(base, &rootfs)?;
+                if let Some(size) = size {
+                    // Grow the file only, like the qcow2 overlay's larger
+                    // virtual size; the partition table is left alone.
+                    run_command(
+                        "qemu-img",
+                        &["resize", "-f", "raw", rootfs.to_str().unwrap(), size],
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Build the cloud-hypervisor `--disk` flag for a VM's rootfs and
+    /// cloud-init ISO. Every disk names its `image_type`: cloud-hypervisor
+    /// v54+ refuses to start without it. Shared by the VM and image
+    /// start-script builders.
+    pub fn disk_flags(self, vm_dir: &Path) -> String {
+        let d = vm_dir.display();
+        let rootfs = match self {
+            DiskFormat::Qcow2 => format!("path={d}/rootfs.qcow2,image_type=qcow2,backing_files=on"),
+            DiskFormat::Raw => format!("path={d}/rootfs.raw,image_type=raw"),
+        };
+        format!("--disk {rootfs} path=\"{d}/ci.iso\",image_type=raw")
+    }
 }
 
 /// Build the cloud-hypervisor `--device path=...` VFIO passthrough section for
@@ -631,7 +715,7 @@ mod tests {
 
     #[test]
     fn disk_flags_declare_image_type_for_every_disk() {
-        let flags = disk_flags(Path::new("/vms/a"));
+        let flags = DiskFormat::Qcow2.disk_flags(Path::new("/vms/a"));
         let disks: Vec<&str> = flags
             .strip_prefix("--disk ")
             .expect(&flags)
@@ -642,6 +726,72 @@ mod tests {
         assert!(disks[0].contains("image_type=qcow2"), "{flags}");
         assert!(disks[1].contains("/vms/a/ci.iso"), "{flags}");
         assert!(disks[1].contains("image_type=raw"), "{flags}");
+    }
+
+    #[test]
+    fn disk_sizes_parse_with_binary_units() {
+        assert_eq!(parse_size_bytes("10G"), Some(10 << 30));
+        assert_eq!(parse_size_bytes("40g"), Some(40 << 30));
+        assert_eq!(parse_size_bytes("5120M"), Some(5120 << 20));
+        assert_eq!(parse_size_bytes("1T"), Some(1 << 40));
+        assert_eq!(parse_size_bytes("4096"), Some(4096));
+        assert_eq!(parse_size_bytes("lots"), None);
+        assert_eq!(parse_size_bytes(""), None);
+    }
+
+    #[test]
+    fn root_disk_never_shrinks_below_the_image() {
+        let forty = 40u64 << 30;
+        assert_eq!(grow_only_size(Some("10G"), forty), None);
+        assert_eq!(grow_only_size(Some("40G"), forty), None);
+        assert_eq!(grow_only_size(Some("60G"), forty), Some("60G".to_string()));
+        assert_eq!(grow_only_size(None, forty), None);
+        // An unparseable size is passed on for qemu-img to report.
+        assert_eq!(
+            grow_only_size(Some("lots"), forty),
+            Some("lots".to_string())
+        );
+    }
+
+    #[test]
+    fn raw_disk_flags_boot_the_raw_rootfs_without_backing_files() {
+        let flags = DiskFormat::Raw.disk_flags(Path::new("/vms/a"));
+        assert_eq!(
+            flags,
+            "--disk path=/vms/a/rootfs.raw,image_type=raw path=\"/vms/a/ci.iso\",image_type=raw"
+        );
+    }
+
+    #[test]
+    fn private_files_are_owner_only_even_when_replacing_a_public_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("user-data");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private_file(&path, "secret").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "secret");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn raw_rootfs_is_a_copy_of_the_base_disk() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("base.raw");
+        fs::write(&base, b"base disk").unwrap();
+        let vm_dir = tmp.path().join("vm");
+        fs::create_dir_all(&vm_dir).unwrap();
+
+        DiskFormat::Raw.create_rootfs(&base, &vm_dir, None).unwrap();
+
+        assert_eq!(fs::read(vm_dir.join("rootfs.raw")).unwrap(), b"base disk");
+        assert!(!vm_dir.join("rootfs.qcow2").exists());
+        // The VM writes to its own copy, never to the image's base disk.
+        fs::write(vm_dir.join("rootfs.raw"), b"guest wrote").unwrap();
+        assert_eq!(fs::read(&base).unwrap(), b"base disk");
     }
 
     #[test]
