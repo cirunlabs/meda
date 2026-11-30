@@ -77,6 +77,26 @@ collect() {
     grep -m1 'model name' /proc/cpuinfo
     sudo dmesg | tail -30
   } > "$dest/state.txt" 2>&1
+  # The host's side: meda reaches the guest from the host through the
+  # netns veth, not from inside the netns as the monitor does.
+  local nsip vh
+  nsip=$(jq -r .netns_ip "$vm_dir/netns.json" 2>/dev/null)
+  vh=$(jq -r .veth_host "$vm_dir/netns.json" 2>/dev/null)
+  {
+    echo "== host route to $nsip"; ip route get "$nsip"
+    echo "== host ping $nsip"; ping -c2 -W1 "$nsip"
+    echo "== host link $vh"; ip -s link show "$vh"; ip addr show "$vh"
+    echo "== host neighbours"; ip neigh show dev "$vh"
+    echo "== netns addrs/routes"; sudo ip netns exec "$ns" ip addr; sudo ip netns exec "$ns" ip route
+    echo "== sysctl"; sysctl net.ipv4.ip_forward net.ipv4.conf.all.rp_filter "net.ipv4.conf.$vh.rp_filter" 2>&1
+    echo "== docker"; systemctl show docker -p ActiveState -p ActiveEnterTimestamp 2>&1
+    echo "== ssh -v from host"
+    timeout 15 ssh -v -i "$HOME/.meda/ssh/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes \
+      -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 \
+      "cirun@$nsip" true 2>&1 | tail -25
+  } > "$dest/host-net.txt" 2>&1
+  sudo iptables-save > "$dest/iptables-save.txt" 2>&1
+  sudo nft list ruleset > "$dest/nft-ruleset.txt" 2>&1
   # Same counters 5 s later: is the guest sending anything at all?
   sleep 5
   { echo "== 5 s later"; [ -n "$pid" ] && ps -L -o tid,stat,time,comm -p "$pid"; sudo ip netns exec "$ns" ip -s link show "$tap"; } >> "$dest/state.txt" 2>&1
@@ -105,6 +125,8 @@ kvm_check() {
     sudo setfacl -m "u:$USER:rw" /dev/kvm
   fi
 }
+sudo nft list ruleset > "$OUT/nft-start.txt" 2>&1
+systemctl show docker -p ActiveState -p ActiveEnterTimestamp > "$OUT/docker-start.txt" 2>&1
 echo "$(date -u +%FT%T.%N) start: $(stat -c 'inode=%i ctime=%z mode=%A owner=%U:%G' /dev/kvm)" > "$OUT/kvm-acl.log"
 
 fails=0
