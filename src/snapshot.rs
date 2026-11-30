@@ -81,6 +81,20 @@ pub async fn snapshot(config: &Config, name: &str, json: bool) -> Result<()> {
     snap_result?;
     resume_result?;
 
+    // VMs started through `sudo ip netns exec` run cloud-hypervisor as
+    // root, so the snapshot files are root's. Give them to the VM dir's
+    // owner (meda's user): punching zero pages needs write access, and
+    // clones can only hardlink memory-ranges when they own it.
+    {
+        use std::os::unix::fs::MetadataExt;
+        let dir = fs::metadata(&vm_dir)?;
+        let owner = format!("{}:{}", dir.uid(), dir.gid());
+        if fs::metadata(snap_dir.join("state.json")).is_ok_and(|m| m.uid() != dir.uid()) {
+            let _ =
+                run_command_quietly("sudo", &["chown", "-R", &owner, snap_dir.to_str().unwrap()]);
+        }
+    }
+
     let mem = snap_dir.join("memory-ranges");
     if mem.exists() {
         match punch_zero_pages(&mem) {
