@@ -949,52 +949,80 @@ fn host_fact(cmd: &str, args: &[&str]) -> String {
         .unwrap_or_else(|e| format!("{cmd}: {e}"))
 }
 
+// Run the meda CLI with `args`, failing the test on error, and log how
+// long it took so slow phases show up in the CI log.
+fn meda_timed(args: &[&str]) {
+    let t = std::time::Instant::now();
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+    cmd.args(args);
+    cmd.assert().success();
+    info!(
+        "meda {}: {:.1} s",
+        args.join(" "),
+        t.elapsed().as_secs_f64()
+    );
+}
+
+// Write time of the oldest snapshot under `vms`: the template's, since a
+// clone's state.json is a later copy.
+fn oldest_snapshot_time(vms: &std::path::Path) -> std::time::SystemTime {
+    std::fs::read_dir(vms)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            std::fs::metadata(e.path().join("snapshot/state.json"))
+                .and_then(|m| m.modified())
+                .ok()
+        })
+        .min()
+        .expect("no snapshot under the VM dir")
+}
+
 // A VM restored from a template snapshot taken a while ago must come up
 // with the host's wall clock, not the time the snapshot was taken.
 #[test]
 #[serial]
 fn test_cli_run_restored_clock() {
     let temp_dir = setup_test_env();
+    // Without the fix the guest is behind by the snapshot's age, so 15 s
+    // is unambiguous against the 2 s threshold below.
     let wait: u64 = env::var("MEDA_TEST_CLOCK_WAIT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(90);
+        .unwrap_or(15);
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-    cmd.args(["create-image", "clock-test-image", "--json"]);
-    cmd.assert().success();
-
+    meda_timed(&["create-image", "clock-test-image", "--json"]);
     // The first run builds and snapshots the template.
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-    cmd.args([
+    meda_timed(&[
         "run",
         "clock-test-image:latest",
         "--name",
         "clock-first",
         "--json",
     ]);
-    cmd.assert().success();
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-    cmd.args(["delete", "clock-first", "--json"]);
-    cmd.assert().success();
+    meda_timed(&["delete", "clock-first", "--json"]);
 
-    info!("waiting {wait} s so the template snapshot ages");
-    std::thread::sleep(Duration::from_secs(wait));
+    // Age counts from the template snapshot's write, so the first clone's
+    // restore and delete above already count toward it.
+    let snapshot_at = oldest_snapshot_time(&temp_dir.path().join("vms"));
+    let ready_at = snapshot_at + Duration::from_secs(wait);
+    if let Ok(left) = ready_at.duration_since(std::time::SystemTime::now()) {
+        info!(
+            "waiting {:.1} s more so the template snapshot is {wait} s old",
+            left.as_secs_f64()
+        );
+        std::thread::sleep(left);
+    }
 
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
-    cmd.args([
+    // `meda run` returns once the restored guest answers SSH.
+    meda_timed(&[
         "run",
         "clock-test-image:latest",
         "--name",
         "clock-vm",
         "--json",
     ]);
-    cmd.assert().success();
     let ip = vm_ip("clock-vm");
-    if !wait_for_vm_ready(&ip) {
-        debug_test_failure("test_cli_run_restored_clock");
-        panic!("VM at {ip} never became reachable over SSH");
-    }
 
     // The guest reads its clock right after a line from the host arrives,
     // so the host time at sending is the reference, free of SSH setup time.
