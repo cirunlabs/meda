@@ -2147,12 +2147,7 @@ echo $! > "{}/pid"
         device_section,
         vm_dir.display(),
         vm_dir.display(),
-        crate::util::ch_start_wait(
-            &vm_dir,
-            &config.cr_bin,
-            false,
-            crate::util::CH_START_TIMEOUT
-        ),
+        crate::util::ch_start_wait(&vm_dir, crate::util::CH_START_TIMEOUT),
     );
 
     let start_script_path = vm_dir.join("start.sh");

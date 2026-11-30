@@ -359,12 +359,7 @@ sudo bash -c '
 sudo chmod 0666 "{vmdir}/api.sock" 2>/dev/null || true
 "#,
         vmdir = vm_dir.display(),
-        wait = crate::util::ch_start_wait(
-            &vm_dir,
-            &config.cr_bin,
-            true,
-            crate::util::CH_START_TIMEOUT
-        ),
+        wait = crate::util::ch_start_wait(&vm_dir, crate::util::CH_START_TIMEOUT),
         disk = crate::util::disk_flags(&vm_dir),
         netns = netns_spec.netns,
         ch = config.ch_bin.display(),

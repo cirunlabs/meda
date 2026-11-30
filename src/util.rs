@@ -461,38 +461,31 @@ pub const CH_START_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Shell lines for a VM start script, run right after cloud-hypervisor is
 /// launched in the background with its pid in `{vm_dir}/pid`: poll until
-/// the VM reports `Running` over its API socket and return then, fail at
-/// once if cloud-hypervisor exits, and fail after `timeout` otherwise.
-/// `privileged` runs ch-remote with sudo, for a root-owned socket.
-pub fn ch_start_wait(
-    vm_dir: &Path,
-    ch_remote: &Path,
-    privileged: bool,
-    timeout: Duration,
-) -> String {
+/// it serves its API socket and return then, fail at once if it exits,
+/// and fail after `timeout` otherwise.
+pub fn ch_start_wait(vm_dir: &Path, timeout: Duration) -> String {
     const POLL: Duration = Duration::from_millis(50);
     let vmdir = vm_dir.display();
-    let cr = ch_remote.display();
-    let sudo = if privileged { "sudo -n " } else { "" };
-    let timeout_ms = timeout.as_millis();
+    let timeout_cs = timeout.as_millis().div_ceil(10);
     let secs = timeout.as_secs_f64();
     format!(
         r#"ch_pid="$(cat "{vmdir}/pid" 2>/dev/null)"
-ch_deadline=$(( $(date +%s%3N) + {timeout_ms} ))
-while [ "$(date +%s%3N)" -lt "$ch_deadline" ]; do
+# Time since boot in centiseconds: unlike the wall clock, it never jumps.
+ch_now() {{ local up; read -r up _ < /proc/uptime; echo $(( 10#${{up/./}} )); }}
+ch_deadline=$(( $(ch_now) + {timeout_cs} ))
+until [ -S "{vmdir}/api.sock" ]; do
   if [ -z "$ch_pid" ] || [ ! -d "/proc/$ch_pid" ]; then
     echo "ERROR: Cloud Hypervisor exited during start. Check log: {vmdir}/ch.log" >&2
     exit 1
   fi
-  if [ -S "{vmdir}/api.sock" ] &&
-     {sudo}timeout 1 "{cr}" --api-socket "{vmdir}/api.sock" info 2>/dev/null | grep -q '"state": *"Running"'; then
-    ch_ready=1
-    break
+  if [ "$(ch_now)" -ge "$ch_deadline" ]; then
+    echo "ERROR: Cloud Hypervisor did not open its API socket within {secs} s. Check log: {vmdir}/ch.log" >&2
+    exit 1
   fi
   sleep {poll}
 done
-if [ -z "${{ch_ready:-}}" ]; then
-  echo "ERROR: Cloud Hypervisor VM not running after {secs} s. Check log: {vmdir}/ch.log" >&2
+if [ ! -d "/proc/$ch_pid" ]; then
+  echo "ERROR: Cloud Hypervisor exited during start. Check log: {vmdir}/ch.log" >&2
   exit 1
 fi
 "#,
@@ -746,22 +739,6 @@ mod tests {
         use std::process::{Child, Command, Output};
         use std::time::{Duration, Instant};
 
-        // A stand-in for ch-remote: `info` reports the VM running once a
-        // `running` file sits next to the API socket.
-        fn fake_ch_remote(dir: &Path) -> std::path::PathBuf {
-            let path = dir.join("ch-remote");
-            std::fs::write(
-                &path,
-                "#!/bin/sh\n\
-                 if [ -e \"$(dirname \"$2\")/running\" ]; then echo '{\"state\": \"Running\"}'; \
-                 else echo '{\"state\": \"Created\"}'; fi\n",
-            )
-            .unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            path
-        }
-
         // A live process standing in for cloud-hypervisor, its pid recorded
         // where the start script writes it.
         fn fake_ch(dir: &Path) -> Child {
@@ -771,41 +748,41 @@ mod tests {
         }
 
         fn run_wait(dir: &Path, timeout: Duration) -> (Output, Duration) {
-            let script = ch_start_wait(dir, &fake_ch_remote(dir), false, timeout);
             let t = Instant::now();
-            let out = Command::new("bash").arg("-c").arg(script).output().unwrap();
+            let out = Command::new("bash")
+                .arg("-c")
+                .arg(ch_start_wait(dir, timeout))
+                .output()
+                .unwrap();
             (out, t.elapsed())
         }
 
-        fn become_ready(dir: &Path) {
-            std::os::unix::net::UnixListener::bind(dir.join("api.sock")).unwrap();
-            std::fs::write(dir.join("running"), "").unwrap();
+        fn serve_api(dir: &Path) -> std::os::unix::net::UnixListener {
+            std::os::unix::net::UnixListener::bind(dir.join("api.sock")).unwrap()
         }
 
         #[test]
-        fn returns_as_soon_as_the_vm_runs() {
+        fn returns_once_the_api_socket_is_up() {
             let dir = tempfile::tempdir().unwrap();
             let mut ch = fake_ch(dir.path());
-            let ready_dir = dir.path().to_path_buf();
-            let readier = std::thread::spawn(move || {
+            let api_dir = dir.path().to_path_buf();
+            let api = std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(300));
-                become_ready(&ready_dir);
+                serve_api(&api_dir)
             });
 
             let (out, took) = run_wait(dir.path(), Duration::from_secs(10));
-            readier.join().unwrap();
+            drop(api.join().unwrap());
             ch.kill().unwrap();
             ch.wait().unwrap();
 
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{err}");
             assert!(
                 took >= Duration::from_millis(300),
                 "returned before ready: {took:?}"
             );
+            // Well inside the 10 s deadline: it returned because CH was up.
             assert!(
                 took < Duration::from_secs(5),
                 "slow to notice ready: {took:?}"
@@ -813,21 +790,22 @@ mod tests {
         }
 
         #[test]
-        fn fails_at_the_deadline_when_the_vm_never_runs() {
+        fn fails_at_the_deadline_when_the_api_never_comes_up() {
             let dir = tempfile::tempdir().unwrap();
             let mut ch = fake_ch(dir.path());
-            // The API answers but the VM is never running.
-            std::os::unix::net::UnixListener::bind(dir.path().join("api.sock")).unwrap();
 
             let (out, took) = run_wait(dir.path(), Duration::from_secs(1));
             ch.kill().unwrap();
             ch.wait().unwrap();
 
-            assert!(!out.status.success());
             let err = String::from_utf8_lossy(&out.stderr);
-            assert!(err.contains("not running after 1 s"), "{err}");
+            assert!(!out.status.success(), "{err}");
+            assert!(err.contains("within 1 s"), "{err}");
             assert!(err.contains("ch.log"), "{err}");
-            assert!(took >= Duration::from_secs(1), "gave up early: {took:?}");
+            assert!(
+                took >= Duration::from_secs(1),
+                "gave up early: {took:?}: {err}"
+            );
             assert!(
                 took < Duration::from_secs(5),
                 "overran the deadline: {took:?}"
@@ -843,8 +821,8 @@ mod tests {
 
             let (out, took) = run_wait(dir.path(), Duration::from_secs(10));
 
-            assert!(!out.status.success());
             let err = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{err}");
             assert!(err.contains("exited"), "{err}");
             assert!(
                 took < Duration::from_secs(5),
