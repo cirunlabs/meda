@@ -140,6 +140,24 @@ jobs:
           - group: vm-restored-clock
             seed: true
             tests: test_cli_run_restored_clock
+          - group: exp-a1
+            seed: true
+            tests: test_cli_run_image_ssh
+          - group: exp-a2
+            seed: true
+            tests: test_cli_run_image_ssh
+          - group: exp-a3
+            seed: true
+            tests: test_cli_run_image_ssh
+          - group: exp-a4
+            seed: true
+            tests: test_cli_run_image_ssh
+          - group: exp-a5
+            seed: true
+            tests: test_cli_run_image_ssh
+          - group: exp-a6
+            seed: true
+            tests: test_cli_run_image_ssh
           - group: vm-image-resources
             seed: true
             tests: test_cli_vm_to_image_resource_preservation
