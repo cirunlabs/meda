@@ -306,7 +306,7 @@ pub fn guest_network_config(mac: &str, subnet: &str) -> String {
 ethernets:
   ens4:
     match:
-       macaddress: {mac}
+       macaddress: "{mac}"
     addresses: [{subnet}.2/24]
     gateway4: {subnet}.1
     set-name: ens4
@@ -597,6 +597,18 @@ mod tests {
         // One of this meda's stopped VMs: no process, but its dir names it.
         let owned = HashSet::from(["tap-707e130b".to_string()]);
         assert!(orphaned_taps(IP_LINK, &owned).is_empty());
+    }
+
+    // cloud-init reads network-config as YAML 1.1, where an unquoted
+    // 52:54:46:14:07:22 is the base-60 integer 41145026842: the guest then
+    // waits for a NIC with that "MAC" and never brings up its network.
+    #[test]
+    fn guest_network_config_quotes_the_mac() {
+        let config = guest_network_config("52:54:46:14:07:22", "10.1.2");
+        assert!(
+            config.contains(r#"macaddress: "52:54:46:14:07:22""#),
+            "{config}"
+        );
     }
 
     #[test]

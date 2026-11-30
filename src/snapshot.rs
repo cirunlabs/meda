@@ -52,35 +52,9 @@ pub async fn snapshot(config: &Config, name: &str, json: bool) -> Result<()> {
         )));
     }
 
+    take_snapshot(config, name, DRAIN_TIMEOUT).await?;
+
     let snap_dir = snapshot_dir(config, name);
-    if snap_dir.exists() {
-        // Wipe a previous snapshot — ch-remote refuses to write into a
-        // non-empty destination, and the caller clearly wants the fresh one.
-        fs::remove_dir_all(&snap_dir)?;
-    }
-    fs::create_dir_all(&snap_dir)?;
-
-    info!("pausing VM {} for snapshot", name);
-    run_command(
-        &config.cr_bin.to_string_lossy(),
-        &["--api-socket", sock.to_str().unwrap(), "pause"],
-    )?;
-
-    info!("writing snapshot to {}", snap_dir.display());
-    let url = format!("file://{}", snap_dir.display());
-    // Resume-on-failure: if ch-remote snapshot errors out we shouldn't
-    // leave the VM paused — that would look like a hang to the caller.
-    let snap_result = run_command(
-        &config.cr_bin.to_string_lossy(),
-        &["--api-socket", sock.to_str().unwrap(), "snapshot", &url],
-    );
-    let resume_result = run_command_quietly(
-        &config.cr_bin.to_string_lossy(),
-        &["--api-socket", sock.to_str().unwrap(), "resume"],
-    );
-    snap_result?;
-    resume_result?;
-
     if json {
         println!(
             "{}",
@@ -94,6 +68,56 @@ pub async fn snapshot(config: &Config, name: &str, json: bool) -> Result<()> {
         info!("snapshot written to {}", snap_dir.display());
     }
     Ok(())
+}
+
+/// How long [`snapshot`] keeps retaking a snapshot that caught a disk
+/// request in flight before it gives up.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Pause the VM, write its snapshot, resume it; again until the snapshot
+/// holds no disk request the device had not completed (see
+/// [`crate::disk_queues`]: every VM restored from such a snapshot hangs).
+/// After `timeout` fails, leaving no snapshot.
+async fn take_snapshot(config: &Config, name: &str, timeout: Duration) -> Result<()> {
+    let cr = config.cr_bin.to_string_lossy();
+    let sock = api_sock(config, name);
+    let sock = sock.to_str().unwrap();
+    let snap_dir = snapshot_dir(config, name);
+    let url = format!("file://{}", snap_dir.display());
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if snap_dir.exists() {
+            // ch-remote refuses to write into a non-empty destination.
+            fs::remove_dir_all(&snap_dir)?;
+        }
+        fs::create_dir_all(&snap_dir)?;
+
+        info!("pausing VM {} for snapshot", name);
+        run_command(&cr, &["--api-socket", sock, "pause"])?;
+        info!("writing snapshot to {}", snap_dir.display());
+        // Resume even if the snapshot fails: a VM left paused looks hung.
+        let snap_result = run_command(&cr, &["--api-socket", sock, "snapshot", &url]);
+        let resume_result = run_command_quietly(&cr, &["--api-socket", sock, "resume"]);
+        snap_result?;
+        resume_result?;
+
+        let unfinished = crate::disk_queues::unfinished_disk_requests(&snap_dir)?;
+        if unfinished.is_empty() {
+            return Ok(());
+        }
+        fs::remove_dir_all(&snap_dir)?;
+        let unfinished = unfinished.join(", ");
+        if std::time::Instant::now() >= deadline {
+            return Err(Error::Other(format!(
+                "VM '{name}' had a disk request in flight at every snapshot for {}s \
+                 ({unfinished}); a VM restored from such a snapshot never finishes \
+                 that request, so none was kept",
+                timeout.as_secs()
+            )));
+        }
+        info!("snapshot of {name} caught a disk request in flight ({unfinished}); taking it again");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Restore-in-place: the VM must already exist on disk (snapshot taken
@@ -532,6 +556,79 @@ fn dir_size(path: &Path) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::disk_queues::test_support::write_snapshot;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A "running" VM `vm` whose ch-remote is a script that logs its
+    /// commands and, on the n-th `snapshot file://DIR`, writes into DIR a
+    /// snapshot whose root disk queue holds `pending[n-1]` unfinished
+    /// requests (the last entry repeats).
+    fn vm_with_snapshots(tmp: &Path, pending: &[u16]) -> Config {
+        let mut config = Config::new().unwrap();
+        config.vm_root = tmp.join("vms");
+        let vm_dir = config.vm_dir("vm");
+        fs::create_dir_all(&vm_dir).unwrap();
+        fs::write(vm_dir.join("pid"), std::process::id().to_string()).unwrap();
+        fs::write(vm_dir.join("api.sock"), "").unwrap();
+        for (n, p) in pending.iter().enumerate() {
+            let fixture = tmp.join(format!("snap-{}", n + 1));
+            fs::create_dir_all(&fixture).unwrap();
+            write_snapshot(&fixture, &[("_disk0", true, &[(100 + p, 100)])]);
+        }
+        let script = tmp.join("ch-remote");
+        fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+echo "$3" >> {tmp}/calls
+[ "$3" = snapshot ] || exit 0
+n=$(grep -c '^snapshot$' {tmp}/calls)
+[ -d {tmp}/snap-$n ] || n={last}
+cp {tmp}/snap-$n/* "${{4#file://}}/"
+"#,
+                tmp = tmp.display(),
+                last = pending.len()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        config.cr_bin = script;
+        config
+    }
+
+    fn calls(tmp: &Path) -> String {
+        fs::read_to_string(tmp.join("calls"))
+            .unwrap()
+            .replace('\n', " ")
+    }
+
+    #[tokio::test]
+    async fn snapshot_retakes_until_no_disk_request_is_in_flight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = vm_with_snapshots(tmp.path(), &[1, 1, 0]);
+        snapshot(&config, "vm", true).await.unwrap();
+        assert_eq!(
+            calls(tmp.path()).trim(),
+            "pause snapshot resume pause snapshot resume pause snapshot resume"
+        );
+        let snap = snapshot_dir(&config, "vm");
+        assert!(crate::disk_queues::unfinished_disk_requests(&snap)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_fails_and_keeps_none_when_a_disk_request_stays_in_flight() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = vm_with_snapshots(tmp.path(), &[1]);
+        let err = take_snapshot(&config, "vm", Duration::from_millis(300))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("_disk0 queue 0: 1 unfinished"), "{err}");
+        assert!(!snapshot_dir(&config, "vm").exists());
+        assert!(calls(tmp.path()).trim().ends_with("resume"));
+    }
 
     #[test]
     fn dir_size_empty() {
