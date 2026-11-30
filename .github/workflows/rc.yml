@@ -1,0 +1,46 @@
+name: Release candidate
+
+# TEMPORARY, for integration/windows-memory: builds the release binaries
+# exactly as release.yml's snapshot mode does (GoReleaser, cargo-zigbuild,
+# the same pinned actions) and uploads them with their sha256, without
+# publishing anything.
+
+on:
+  push:
+    branches: ["integration/windows-memory"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        with:
+          version: 0.15.2
+      - name: Install openssl
+        run: sudo apt-get install pkg-config libssl-dev
+
+      - name: GoReleaser (snapshot)
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          version: v2.20.2
+          args: release --clean --snapshot
+
+      - name: Checksums
+        run: |
+          find dist -type f -name meda -exec sha256sum {} \; | tee dist/meda-binaries.sha256
+          ./dist/*x86_64*/meda --version || find dist -path '*amd64*' -name meda -exec {} --version \;
+
+      - name: Upload assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: meda-rc
+          path: dist/*
