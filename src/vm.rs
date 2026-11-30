@@ -343,7 +343,7 @@ sudo bash -c '
     --serial tty \
     --kernel "{fw}" \
     --cpus {cpus} \
-    --memory {mem} \
+    {mem} \
     {disk} \
     --net tap={tap},mac={mac} \
     --rng src=/dev/urandom{devsec} \
@@ -365,7 +365,7 @@ sudo chmod 0666 "{vmdir}/api.sock" 2>/dev/null || true
         ch = config.ch_bin.display(),
         fw = config.fw_bin.display(),
         cpus = crate::util::cpus_flag_value(resources.cpus, !resources.devices.is_empty()),
-        mem = crate::util::memory_flag_value(&resources.memory, !resources.devices.is_empty()),
+        mem = crate::util::memory_flags(&resources.memory, !resources.devices.is_empty()),
         tap = tap_name,
         mac = mac,
         devsec = device_section,

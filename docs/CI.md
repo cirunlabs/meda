@@ -10,8 +10,9 @@ Runs on every push and pull request to `main`. All jobs run in parallel.
 
 - **Lint and Format**: `rustfmt`, Clippy (`-D warnings`), docs build, trailing whitespace, LF line endings.
 - **Unit Tests**: `cargo test --bins`.
-- **Integration (matrix)**: the integration tests split into groups (`basic`, `vm-create`, `vm-create-image`, `vm-image-workflow`, `vm-ssh`, `vm-ssh-port-forward`, `vm-ssh-userdata`, `vm-run-image`, `vm-image-resources`), one runner each, with KVM.
+- **Integration (matrix)**: the integration tests split into groups (`basic`, `vm-create`, `vm-create-image`, `vm-image-workflow`, `vm-ssh`, `vm-ssh-port-forward`, `vm-ssh-userdata`, `vm-run-image`, `vm-image-resources`, `vm-memory`), one runner each, with KVM.
   A bootstrapped asset dir (Ubuntu base image, cloud-hypervisor, firmware, ORAS) is cached in `/dev/shm` and hardlinked into each test's asset dir through `MEDA_TEST_SEED_ASSETS`, so tests do not re-download the base image. VM dirs stay on disk (cloud-hypervisor snapshots fail on tmpfs).
+  `vm-memory` runs `tests/integration/memory.sh` instead of cargo tests: it checks that idle cold-booted and restored VMs hold on the host only what their guest uses, that memory a guest frees goes back to the host, and that restoring from a snapshot with zero pages punched out reaches a running VM no more than 100 ms later than from the same snapshot without holes. Its VM dirs live on a dedicated tmpfs mount (writes to `/dev/shm` fail with EDQUOT).
   SSH tests fail when SSH fails, and `vm-ssh` prints the guest boot journal so boot-time regressions show up in the log.
 - **Advisories and Spelling**: `cargo audit`, `cargo machete`, secret grep, aspell. Informational, never fails.
 

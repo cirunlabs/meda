@@ -1762,21 +1762,24 @@ fn superseded_templates(
     resources: &crate::vm::VmResources,
 ) -> Vec<String> {
     let prefix = sanitize_vm_name(&format!("__tpl_{}_", image_slug(image_ref)));
-    let suffix = sanitize_vm_name(&format!(
-        "_{}c_{}_{}",
-        resources.cpus, resources.memory, resources.disk_size
-    ));
+    let size = size_suffix(resources);
     let mut names = Vec::new();
     let mut in_use = std::collections::HashSet::new();
     if let Ok(entries) = fs::read_dir(&config.vm_root) {
         for e in entries.flatten() {
             in_use.extend(crate::snapshot::clone_source(&e.path()));
             let name = e.file_name().to_string_lossy().to_string();
-            let digest_part = name
-                .strip_prefix(&prefix)
-                .and_then(|rest| rest.strip_suffix(&suffix));
-            let is_digest_template = digest_part
-                .is_some_and(|d| d.len() == 12 && d.bytes().all(crate::image_store::is_lower_hex));
+            // `<digest12><size>` (v0.5.2) or `<digest12><size>_l<N>`.
+            let is_digest_template = name.strip_prefix(&prefix).is_some_and(|rest| {
+                rest.get(..12)
+                    .is_some_and(|d| d.bytes().all(crate::image_store::is_lower_hex))
+                    && rest[12..].strip_prefix(&size).is_some_and(|layout| {
+                        layout.is_empty()
+                            || layout.strip_prefix("_l").is_some_and(|n| {
+                                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    })
+            });
             if is_digest_template && name != current {
                 names.push(name);
             }
@@ -1795,17 +1798,29 @@ fn superseded_templates(
 /// needs its own template; sharing one would hand every clone the first
 /// caller's size. The digest is in the name so a tag that moves to new
 /// content gets a new template instead of restoring old memory on top of
-/// a different disk.
+/// a different disk. The layout number is in the name so a template whose
+/// snapshot lacks devices meda now boots with is rebuilt, never restored.
 fn template_name(image_ref: &ImageRef, digest: &str, resources: &crate::vm::VmResources) -> String {
     let short = digest.strip_prefix("sha256:").unwrap_or(digest);
     let short = &short[..short.len().min(12)];
     sanitize_vm_name(&format!(
-        "__tpl_{}_{}_{}c_{}_{}",
+        "__tpl_{}_{}{}_l{TEMPLATE_LAYOUT}",
         image_slug(image_ref),
         short,
-        resources.cpus,
-        resources.memory,
-        resources.disk_size,
+        size_suffix(resources),
+    ))
+}
+
+/// Version of the VM device layout captured in template snapshots. Bump it
+/// whenever the boot command line changes in a way a restored clone must
+/// see (2: virtio-balloon with free page reporting).
+const TEMPLATE_LAYOUT: u32 = 2;
+
+/// `_<cpus>c_<memory>_<disk>`: the VM size part of a template name.
+fn size_suffix(resources: &crate::vm::VmResources) -> String {
+    sanitize_vm_name(&format!(
+        "_{}c_{}_{}",
+        resources.cpus, resources.memory, resources.disk_size
     ))
 }
 
@@ -2120,7 +2135,7 @@ cd "{}"
   --serial tty \
   --kernel "{}" \
   --cpus {} \
-  --memory {} \
+  {} \
   {} \
   --net tap={},mac={} \
   --rng src=/dev/urandom{} \
@@ -2137,7 +2152,7 @@ echo $! > "{}/pid"
             options.resources.cpus,
             !options.resources.devices.is_empty(),
         ),
-        crate::util::memory_flag_value(
+        crate::util::memory_flags(
             &options.resources.memory,
             !options.resources.devices.is_empty(),
         ),
@@ -2398,6 +2413,42 @@ mod tests {
         let plan = plan_template(&config, &new, &image_ref, &size).unwrap();
         assert!(plan.stale.contains(&old_tpl));
         assert!(!plan.stale.contains(&other_size));
+    }
+
+    #[test]
+    fn test_v052_template_without_balloon_is_rebuilt_not_reused() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let image_ref = ImageRef::parse("ubuntu:latest", "ghcr.io", "cirunlabs").unwrap();
+        let size = resources(4, "8G", "20G");
+        let image = pull_into_store(&config, &image_ref, DIGEST_A, b"disk");
+
+        // meda v0.5.2 built this template (no balloon device in its
+        // snapshot) for the same digest and size.
+        let v052 = "__tpl_ghcr_io_cirunlabs_ubuntu_latest_aaaaaaaaaaaa_4c_8G_20G";
+        build_template_on_disk(&config, v052, Some(&image));
+        fs::create_dir_all(config.vm_dir("ci-job-1")).unwrap();
+        crate::snapshot::record_clone_source(&config.vm_dir("ci-job-1"), v052).unwrap();
+
+        let plan = plan_template(&config, &image, &image_ref, &size).unwrap();
+        assert!(!plan.ready);
+        assert_ne!(plan.name, v052);
+        assert!(
+            !plan.stale.contains(&v052.to_string()),
+            "clone still needs it"
+        );
+
+        fs::remove_dir_all(config.vm_dir("ci-job-1")).unwrap();
+        let plan = plan_template(&config, &image, &image_ref, &size).unwrap();
+        assert!(plan.stale.contains(&v052.to_string()));
+
+        // The rebuilt template is reused on the next run.
+        fs::remove_dir_all(config.vm_dir(v052)).unwrap();
+        build_template_on_disk(&config, &plan.name, Some(&image));
+        let next = plan_template(&config, &image, &image_ref, &size).unwrap();
+        assert!(next.ready);
+        assert_eq!(next.name, plan.name);
+        assert!(next.stale.is_empty(), "{:?}", next.stale);
     }
 
     #[test]

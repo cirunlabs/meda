@@ -143,6 +143,9 @@ jobs:
           - group: vm-image-resources
             seed: true
             tests: test_cli_vm_to_image_resource_preservation
+          - group: vm-memory
+            seed: true
+            script: tests/integration/memory.sh
     env:
       RUST_LOG: meda=info,integration_tests=info
     steps:
@@ -218,9 +221,24 @@ jobs:
           ls -la "$SEED_DIR"
 
       - name: Run integration tests (${{ matrix.group }})
+        if: matrix.tests
         env:
           MEDA_TEST_SEED_ASSETS: ${{ matrix.seed && env.SEED_DIR || '' }}
         run: cargo test --test integration_tests -- ${{ matrix.tests }} --nocapture
+
+      - name: Run ${{ matrix.script }}
+        if: matrix.script
+        env:
+          MEDA: ${{ env.CARGO_TARGET_DIR }}/debug/meda
+          MEDA_TEST_SEED_ASSETS: ${{ env.SEED_DIR }}
+          MEDA_VM_DIR: /mnt/meda-vms
+          MEDA_DISK_SIZE: 3G
+        run: |
+          # A fresh tmpfs: snapshots written to /dev/shm fail with EDQUOT,
+          # and on the runner disk a 2 GiB snapshot took ~8 s.
+          sudo mkdir -p "$MEDA_VM_DIR"
+          sudo mount -t tmpfs -o size=6G,mode=1777 tmpfs "$MEDA_VM_DIR"
+          ${{ matrix.script }}
 
       - name: Debug on test failure
         if: failure()

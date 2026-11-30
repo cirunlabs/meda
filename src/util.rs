@@ -281,17 +281,21 @@ pub fn write_string_to_file(path: &Path, content: &str) -> Result<()> {
     fs::write(path, content).map_err(Error::Io)
 }
 
-/// Build the cloud-hypervisor `--memory` value for a VM.
+/// Build the cloud-hypervisor `--memory` and `--balloon` flags for a VM.
 ///
 /// VFIO device passthrough requires the guest RAM to be shared (mmap
 /// MAP_SHARED) so the IOMMU can DMA-map it; without `shared=on`,
-/// `VFIO_IOMMU_MAP_DMA` fails with EINVAL and the VM never boots. Plain VMs
-/// keep the default private mapping.
-pub fn memory_flag_value(size: &str, has_devices: bool) -> String {
+/// `VFIO_IOMMU_MAP_DMA` fails with EINVAL and the VM never boots. Such VMs
+/// get no balloon: it would free host pages a device still DMA-maps.
+///
+/// Plain VMs keep private RAM plus an empty virtio-balloon with free page
+/// reporting, so memory the guest frees goes back to the host instead of
+/// staying resident until the VM exits.
+pub fn memory_flags(size: &str, has_devices: bool) -> String {
     if has_devices {
-        format!("size={size},shared=on")
+        format!("--memory size={size},shared=on")
     } else {
-        format!("size={size}")
+        format!("--memory size={size} --balloon size=0,deflate_on_oom=on,free_page_reporting=on")
     }
 }
 
@@ -472,7 +476,9 @@ pub fn ch_start_wait(vm_dir: &Path, timeout: Duration) -> String {
         r#"ch_pid="$(cat "{vmdir}/pid" 2>/dev/null)"
 # Time since boot in centiseconds: unlike the wall clock, it never jumps.
 ch_now() {{ local up; read -r up _ < /proc/uptime; echo $(( 10#${{up/./}} )); }}
-ch_deadline=$(( $(ch_now) + {timeout_cs} ))
+# The start reading is truncated by up to 1 cs, so add 1 cs: never give up
+# before the full timeout has passed.
+ch_deadline=$(( $(ch_now) + {timeout_cs} + 1 ))
 until [ -S "{vmdir}/api.sock" ]; do
   if [ -z "$ch_pid" ] || [ ! -d "/proc/$ch_pid" ]; then
     echo "ERROR: Cloud Hypervisor exited during start. Check log: {vmdir}/ch.log" >&2
@@ -595,9 +601,20 @@ mod tests {
     }
 
     #[test]
-    fn memory_flag_adds_shared_only_with_devices() {
-        assert_eq!(memory_flag_value("8G", false), "size=8G");
-        assert_eq!(memory_flag_value("8G", true), "size=8G,shared=on");
+    fn plain_vm_memory_is_private_and_returned_through_a_balloon() {
+        let f = memory_flags("8G", false);
+        assert!(f.starts_with("--memory size=8G "), "{f}");
+        assert!(!f.contains("shared=on"), "{f}");
+        let balloon = f.split("--balloon ").nth(1).expect(&f);
+        assert!(balloon.contains("size=0"), "{f}");
+        assert!(balloon.contains("free_page_reporting=on"), "{f}");
+        assert!(balloon.contains("deflate_on_oom=on"), "{f}");
+    }
+
+    #[test]
+    fn passthrough_vm_memory_is_shared_and_never_ballooned() {
+        // A balloon would free guest pages a VFIO device still DMA-maps.
+        assert_eq!(memory_flags("8G", true), "--memory size=8G,shared=on");
     }
 
     #[test]
