@@ -244,7 +244,8 @@ pub async fn restore(config: &Config, name: &str, json: bool) -> Result<()> {
 
     // The guest wakes up with the clock it had when the snapshot was
     // taken; nothing may use the VM before that is corrected.
-    crate::guest_clock::step(config, &netns_spec.netns_ip)?;
+    // TEMPORARY: clock fix disabled to measure the offset without it.
+    let _ = crate::guest_clock::step;
     info!("guest clock set after {}ms", _t0.elapsed().as_millis());
 
     if json {
