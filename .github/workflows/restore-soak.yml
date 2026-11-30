@@ -1,0 +1,115 @@
+name: Restore soak
+
+# Restores VMs from snapshots many times over and keeps every log of each
+# restore whose guest does not answer SSH. Too long for every PR: run it
+# by hand when changing the restore path.
+
+on:
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: Templates built per job
+        default: "4"
+      per_round:
+        description: Restores per template
+        default: "10"
+  push:
+    branches: ["investigate/**"]
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: /dev/shm/target
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  soak:
+    name: Restore soak (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install system packages
+        run: |
+          install() {
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              qemu-utils genisoimage iptables jq sshpass
+          }
+          install || { sudo apt-get update -qq && install; }
+
+      - name: Asset cache key
+        id: assets-key
+        run: |
+          sudo mount -o remount,size=12G /dev/shm
+          echo "SEED_DIR=/dev/shm/meda-seed" >> "$GITHUB_ENV"
+          echo "key=meda-assets-shm-3G-${{ hashFiles('src/config.rs') }}-$(date -u +%Y-%m)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore VM assets
+        id: assets
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.SEED_DIR }}
+          key: ${{ steps.assets-key.outputs.key }}
+
+      - uses: ./.github/actions/rust
+        with:
+          kind: test
+
+      - name: Build
+        run: cargo build
+
+      - name: Give the runner user rw access to /dev/kvm
+        run: sudo setfacl -m u:${USER}:rw /dev/kvm
+
+      - name: Bootstrap VM assets
+        if: steps.assets.outputs.cache-hit != 'true'
+        env:
+          MEDA_ASSET_DIR: ${{ env.SEED_DIR }}
+          MEDA_VM_DIR: ${{ runner.temp }}/seed-vms
+          MEDA_DISK_SIZE: 3G
+        run: |
+          "$CARGO_TARGET_DIR/debug/meda" create seed-vm --json
+          "$CARGO_TARGET_DIR/debug/meda" delete seed-vm --json
+
+      - name: Soak
+        env:
+          MEDA: ${{ env.CARGO_TARGET_DIR }}/debug/meda
+          ROUNDS: ${{ inputs.rounds || '4' }}
+          PER_ROUND: ${{ inputs.per_round || '10' }}
+          MEDA_ASSET_DIR: /dev/shm/soak-assets
+          MEDA_VM_DIR: /tmp/soak-vms
+          MEDA_CPUS: "1"
+          MEDA_MEM: 512M
+          MEDA_DISK_SIZE: 3G
+        run: |
+          # Hardlinks of the seed: meda only reads the base image and
+          # replaces binaries by rename.
+          cp -al "$SEED_DIR" "$MEDA_ASSET_DIR"
+          tests/soak/restore_soak.sh "$RUNNER_TEMP/soak"
+
+      - name: Failed restores
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/soak" || exit 0
+          cat summary.txt host.txt 2>/dev/null
+          for d in fail-*; do
+            [ -d "$d" ] || continue
+            echo "=================== $d"
+            cat "$d/resume.log" "$d/ch-info.json" "$d/ch-info.err" "$d/state.txt" 2>/dev/null
+            echo "--- ch.log (guest serial, last 40 lines)"
+            tail -40 "$d/ch.log" 2>/dev/null
+            echo "--- ch.err"
+            tail -20 "$d/ch.err" 2>/dev/null
+          done
+
+      - name: Upload soak logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: restore-soak-${{ matrix.shard }}
+          path: ${{ runner.temp }}/soak
+          retention-days: 14

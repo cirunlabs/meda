@@ -1,0 +1,125 @@
+#!/bin/bash
+# Restore soak: build a template, then restore VMs from it over and over,
+# recording per restore how long each step took and, for every restore
+# whose guest does not answer SSH, everything needed to see why: guest
+# serial log, cloud-hypervisor logs, the VM state cloud-hypervisor
+# reports, its threads' CPU time, and the tap's packet counters.
+#
+# Usage: restore_soak.sh <out-dir>
+# Env:   MEDA (binary), ROUNDS (templates built), PER_ROUND (restores per
+#        template), MEDA_ASSET_DIR / MEDA_VM_DIR as for meda itself.
+
+set -uo pipefail
+
+OUT="${1:?usage: restore_soak.sh <out-dir>}"
+MEDA="${MEDA:-meda}"
+ROUNDS="${ROUNDS:-4}"
+PER_ROUND="${PER_ROUND:-10}"
+IMAGE=soak-image
+mkdir -p "$OUT"
+RESULTS="$OUT/results.tsv"
+printf 'round\tindex\tvm\tresult\trun_s\tping_s\ttcp22_s\tbanner_s\tstate\n' > "$RESULTS"
+
+now() { date +%s.%N; }
+since() { awk -v a="$1" -v b="$(now)" 'BEGIN { printf "%.2f", b - a }'; }
+
+# Poll the guest from inside its netns from the moment meda writes the
+# netns spec, and record when it first answers ping, accepts TCP on 22,
+# and sends an SSH banner. Stops when all three are seen or after 70 s.
+monitor() {
+  local vm_dir=$1 t0=$2 log=$3
+  local ns="" ip="" ping="" tcp="" banner=""
+  for _ in $(seq 700); do
+    if [ -z "$ns" ] && [ -f "$vm_dir/netns.json" ] && [ -f "$vm_dir/subnet" ]; then
+      ns=$(jq -r .netns "$vm_dir/netns.json")
+      ip="$(cat "$vm_dir/subnet").2"
+    fi
+    if [ -n "$ns" ]; then
+      [ -z "$ping" ] && sudo ip netns exec "$ns" ping -c1 -W0.2 "$ip" >/dev/null 2>&1 && ping=$(since "$t0")
+      if [ -z "$tcp" ] || [ -z "$banner" ]; then
+        b=$(sudo ip netns exec "$ns" timeout 0.5 bash -c "exec 3<>/dev/tcp/$ip/22 && echo open && head -c 4 <&3" 2>/dev/null)
+        [ -z "$tcp" ] && [[ $b == open* ]] && tcp=$(since "$t0")
+        [ -z "$banner" ] && [[ $b == *SSH- ]] && banner=$(since "$t0")
+      fi
+      [ -n "$ping" ] && [ -n "$tcp" ] && [ -n "$banner" ] && break
+    fi
+    sleep 0.1
+  done
+  printf '%s\t%s\t%s\n' "${ping:--}" "${tcp:--}" "${banner:--}" > "$log"
+}
+
+# Everything about a restored VM that did not answer, while it still runs.
+collect() {
+  local vm=$1 vm_dir=$2 dest=$3
+  mkdir -p "$dest"
+  for f in ch.log ch.err resume.log netns.json subnet tapdev pid; do
+    [ -f "$vm_dir/$f" ] && sudo cp "$vm_dir/$f" "$dest/" 2>/dev/null
+  done
+  [ -f "$vm_dir/snapshot/config.json" ] && cp "$vm_dir/snapshot/config.json" "$dest/snapshot-config.json"
+  local cr="$MEDA_ASSET_DIR/ch-remote" sock="$vm_dir/api.sock"
+  sudo "$cr" --api-socket "$sock" info > "$dest/ch-info.json" 2> "$dest/ch-info.err"
+  local pid ns tap ip
+  pid=$(pgrep -f "cloud-hypervisor --api-socket path=$sock" | head -1)
+  ns=$(jq -r .netns "$vm_dir/netns.json" 2>/dev/null)
+  tap=$(cat "$vm_dir/tapdev" 2>/dev/null)
+  ip="$(cat "$vm_dir/subnet" 2>/dev/null).2"
+  {
+    echo "== ch pid $pid"
+    [ -n "$pid" ] && ps -L -o tid,stat,time,wchan:32,comm -p "$pid"
+    [ -n "$pid" ] && sudo cat "/proc/$pid/status" | grep -E 'State|Threads|VmRSS'
+    echo "== tap $tap in $ns"
+    sudo ip netns exec "$ns" ip -s link show "$tap"
+    echo "== neighbours"
+    sudo ip netns exec "$ns" ip neigh
+    echo "== ping $ip"
+    sudo ip netns exec "$ns" ping -c3 -W1 "$ip"
+    echo "== host"
+    uname -r
+    grep -m1 'model name' /proc/cpuinfo
+    sudo dmesg | tail -30
+  } > "$dest/state.txt" 2>&1
+  # Same counters 5 s later: is the guest sending anything at all?
+  sleep 5
+  { echo "== 5 s later"; [ -n "$pid" ] && ps -L -o tid,stat,time,comm -p "$pid"; sudo ip netns exec "$ns" ip -s link show "$tap"; } >> "$dest/state.txt" 2>&1
+}
+
+echo "host: $(uname -r) $(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2)" | tee "$OUT/host.txt"
+"$MEDA" create-image "$IMAGE" --json > "$OUT/create-image.json" 2> "$OUT/create-image.err" || exit 1
+
+fails=0
+total=0
+for round in $(seq "$ROUNDS"); do
+  # A fresh template each round: the first restore after a build is
+  # one of the cases seen failing.
+  for d in "$MEDA_VM_DIR"/__tpl_*; do
+    [ -d "$d" ] && "$MEDA" delete "$(basename "$d")" --json >/dev/null 2>&1
+  done
+  for i in $(seq "$PER_ROUND"); do
+    vm="r${round}-${i}"
+    vm_dir="$MEDA_VM_DIR/$vm"
+    t0=$(now)
+    monitor "$vm_dir" "$t0" "$OUT/$vm.monitor" &
+    mon=$!
+    RUST_LOG=meda=info timeout 120 "$MEDA" run "$IMAGE:latest" --name "$vm" --json \
+      > "$OUT/$vm.out" 2> "$OUT/$vm.meda.log"
+    rc=$?
+    run_s=$(since "$t0")
+    state=$(sudo "$MEDA_ASSET_DIR/ch-remote" --api-socket "$vm_dir/api.sock" info 2>/dev/null | jq -r .state 2>/dev/null)
+    wait "$mon"
+    IFS=$'\t' read -r ping tcp banner < "$OUT/$vm.monitor"
+    total=$((total + 1))
+    if [ "$rc" -eq 0 ]; then
+      result=ok
+      # Keep the first good restore's logs of each round for comparison.
+      [ "$i" -le 2 ] && collect "$vm" "$vm_dir" "$OUT/ok-$vm"
+    else
+      result=FAIL
+      fails=$((fails + 1))
+      collect "$vm" "$vm_dir" "$OUT/fail-$vm"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$round" "$i" "$vm" "$result" "$run_s" \
+      "$ping" "$tcp" "$banner" "${state:--}" | tee -a "$RESULTS"
+    "$MEDA" delete "$vm" --json >/dev/null 2>&1
+  done
+done
+echo "restores: $total failures: $fails" | tee "$OUT/summary.txt"

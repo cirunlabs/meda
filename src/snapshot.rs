@@ -225,11 +225,17 @@ pub async fn restore(config: &Config, name: &str, json: bool) -> Result<()> {
     // path (ssh to the returned IP) works the instant CH is done.
     let resume_sock = sock.clone();
     let cr_bin = config.cr_bin.clone();
-    Command::new(cr_bin)
-        .args(["--api-socket", resume_sock.to_str().unwrap(), "resume"])
+    // DIAGNOSTIC (restore soak): keep resume's output, exit code and
+    // timing in resume.log instead of discarding them.
+    let resume_log = fs::File::create(vm_dir.join("resume.log"))?;
+    Command::new("sh")
+        .arg("-c")
+        .arg(r#"echo "start $(date +%s.%N)"; "$0" --api-socket "$1" resume; echo "exit $? end $(date +%s.%N)""#)
+        .arg(cr_bin)
+        .arg(resume_sock.to_str().unwrap())
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(resume_log.try_clone()?)
+        .stderr(resume_log)
         .spawn()
         .map_err(|e| Error::CommandFailed(format!("spawn ch-remote resume: {e}")))?;
     let t_resume = _t0.elapsed();
