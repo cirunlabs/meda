@@ -16,6 +16,7 @@ MEDA="${MEDA:-meda}"
 ROUNDS="${ROUNDS:-4}"
 PER_ROUND="${PER_ROUND:-10}"
 mkdir -p "$OUT"
+SOAK_DIR="$(cd "$(dirname "$0")" && pwd)"
 RESULTS="$OUT/results.tsv"
 printf 'round\tindex\tvm\tresult\trun_s\tping_s\ttcp22_s\tbanner_s\tstate\n' > "$RESULTS"
 
@@ -126,6 +127,10 @@ collect_templates() {
     for f in ch.log ch.err start.sh pid tapdev subnet; do
       [ -f "$d/$f" ] && sudo cp "$d/$f" "$dest/$(basename "$d")/" 2>/dev/null
     done
+    if [ -f "$d/snapshot/state.json" ]; then
+      cp "$d/snapshot/state.json" "$dest/$(basename "$d")/"
+      python3 -I "$SOAK_DIR/queue_state.py" "$d/snapshot" > "$dest/$(basename "$d")/queue-state.txt" 2>&1
+    fi
   done
 }
 
