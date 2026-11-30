@@ -103,14 +103,23 @@ VIRTIO_SHA256='303f7ae40dad495d6ae474fdc571df58958a4dbc5c37a522d80f9a203867949d'
 # GitHub release asset; its sha256 matches GitHub's published asset digest.
 CBI_URL='https://github.com/cloudbase/cloudbase-init/releases/download/1.1.9/CloudbaseInitSetup_1_1_9_x64.msi'
 CBI_SHA256='ffbf80515a7311ed00800276a6af7aab23b41d7acf13e79ce3d2d56844f638f7'
-# Git for Windows; the sha256 matches both GitHub's asset digest and the
-# checksum table in the release notes.
-GIT_URL='https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/Git-2.56.1-64-bit.exe'
-GIT_SHA256='c330c72e10b408cc39994bfefdb63542b0d93d21699325c3e0bd874af8a5a559'
-# PowerShell 7; matches GitHub's asset digest and the release's
-# hashes.sha256 file.
-PWSH_URL='https://github.com/PowerShell/PowerShell/releases/download/v7.6.10/PowerShell-7.6.10-win-x64.msi'
-PWSH_SHA256='7d8daea48b450d4d62fcd1ac4d6faa7ac2db5e11aba5061ee81b7496adca8c07'
+# PortableGit (Git for Windows); the sha256 matches GitHub's asset digest
+# and the checksum table in the release notes.
+GIT_URL='https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.1/PortableGit-2.56.1-64-bit.7z.exe'
+GIT_SHA256='9dd04a608ceb5f6ab32a73709e0ecb159d211da71b697c45ff81f6dd0c6b49c7'
+# PowerShell 7 (release zip); matches GitHub's asset digest and the
+# release's hashes.sha256 file.
+PWSH_URL='https://github.com/PowerShell/PowerShell/releases/download/v7.7.0/PowerShell-7.7.0-win-x64.zip'
+PWSH_SHA256='7c74e03b20a75b59715847439d046a6214b1863ee79b187872980f139bb4a05f'
+# zstd; upstream publishes no checksum for the Windows zip (only for the
+# source tarballs) and the release predates GitHub's asset digests, so the
+# sha256 was computed from the file GitHub serves.
+ZSTD_URL='https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-v1.5.7-win64.zip'
+ZSTD_SHA256='acb4e8111511749dc7a3ebedca9b04190e37a17afeb73f55d4425dbf0b90fad9'
+# curl for Windows (curl.se build 8.23.0_10); matches the sha256 curl.se
+# publishes next to the file.
+CURL_URL='https://curl.se/windows/dl-8.23.0_10/curl-8.23.0_10-win64-mingw.zip'
+CURL_SHA256='7157104332c15c80edba0359446584cb317c63f4c3cf5e569b76ecad5aa0e197'
 # Go for the runner tool cache; sha256 from go.dev's download index.
 GO_VERSION=1.26.11
 GO_URL="https://go.dev/dl/go${GO_VERSION}.windows-amd64.zip"
@@ -301,8 +310,10 @@ outer_main() {
         fi
         if $fresh || ! checkpoint_reached sealed; then
             fetch "$CBI_URL" "$CBI_SHA256" "$DL/CloudbaseInitSetup_x64.msi"
-            fetch "$GIT_URL" "$GIT_SHA256" "$DL/Git-64-bit.exe"
-            fetch "$PWSH_URL" "$PWSH_SHA256" "$DL/PowerShell-x64.msi"
+            fetch "$GIT_URL" "$GIT_SHA256" "$DL/PortableGit-64-bit.7z.exe"
+            fetch "$PWSH_URL" "$PWSH_SHA256" "$DL/PowerShell-win-x64.zip"
+            fetch "$ZSTD_URL" "$ZSTD_SHA256" "$DL/zstd-win64.zip"
+            fetch "$CURL_URL" "$CURL_SHA256" "$DL/curl-win64.zip"
             fetch "$GO_URL" "$GO_SHA256" "$DL/go.zip"
             fetch "$RUNNER_URL" "$RUNNER_SHA256" "$DL/actions-runner.zip"
         fi
@@ -473,7 +484,7 @@ stage_inputs() { # installed|configured|sealed
         if [[ $1 != installed ]]; then
             section "$c" "$z"
             cat "$HERE/cloudbase-init.conf"
-            echo "$CBI_SHA256 $GIT_SHA256 $PWSH_SHA256 $GO_VERSION $GO_SHA256 $RUNNER_VERSION $RUNNER_SHA256"
+            echo "$CBI_SHA256 $GIT_SHA256 $PWSH_SHA256 $ZSTD_SHA256 $CURL_SHA256 $GO_VERSION $GO_SHA256 $RUNNER_VERSION $RUNNER_SHA256"
         fi
         if [[ $1 == sealed ]]; then
             section "$z" ""
@@ -528,8 +539,9 @@ checkpoint_reached() { # name
 make_config_iso() { # stage
     local stage=$1 cfg="$BUILD/config"
     rm -rf "$cfg"; mkdir -p "$cfg"
-    cp "$HERE/meda-setup.ps1" "$HERE/cloudbase-init.conf" "$DL/CloudbaseInitSetup_x64.msi" "$DL/Git-64-bit.exe" \
-        "$DL/PowerShell-x64.msi" "$DL/go.zip" "$DL/actions-runner.zip" "$cfg/"
+    cp "$HERE/meda-setup.ps1" "$HERE/cloudbase-init.conf" "$DL/CloudbaseInitSetup_x64.msi" \
+        "$DL/PortableGit-64-bit.7z.exe" "$DL/PowerShell-win-x64.zip" "$DL/zstd-win64.zip" \
+        "$DL/curl-win64.zip" "$DL/go.zip" "$DL/actions-runner.zip" "$cfg/"
     echo "$GO_VERSION" >"$cfg/go-version.txt"
     echo "$RUNNER_VERSION" >"$cfg/runner-version.txt"
     echo "$WIN_DRV" >"$cfg/win-drv.txt"
@@ -767,10 +779,14 @@ inspect_guest() { # name host label
         "git=" + ((git --version 2>&1) -join "")
         "pwsh=" + ((pwsh -NoProfile -Command "`$PSVersionTable.PSVersion.ToString()" 2>&1) -join "")
         "tool_cache=" + [Environment]::GetEnvironmentVariable("RUNNER_TOOL_CACHE", "Machine")
-        "go_cached=" + ((Get-ChildItem "C:\actions-runner\_work\_tool\go" -Filter *.complete -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) -join ",")
+        "go_cached=" + ((Get-ChildItem "C:\hostedtoolcache\windows\go" -Filter *.complete -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }) -join ",")
         "defender_realtime=" + (Get-MpComputerStatus -ErrorAction SilentlyContinue).RealTimeProtectionEnabled
         "runner=" + (Get-Content C:\actions-runner\.meda-runner-version -ErrorAction SilentlyContinue) + " config.cmd=" + (Test-Path C:\actions-runner\config.cmd)
         "w32time=" + (Get-Service W32Time).Status
+        "curl=" + (Get-Command curl.exe).Source + " " + ((curl.exe --version 2>&1 | Select-Object -First 1) -join "")
+        "zstd=" + ((zstd -V 2>&1) -join "")
+        "gnu_tar=" + (Test-Path "C:\Program Files\Git\usr\bin\tar.exe")
+        "agent_toolsdirectory=" + [Environment]::GetEnvironmentVariable("AGENT_TOOLSDIRECTORY", "Machine")
         "autologon_count=" + ((Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon").AutoLogonCount)
     ' 2>&1) || out="ssh command failed: $out"
     printf '%s\n' "$out" | sed "s/^/[$label guest] /"

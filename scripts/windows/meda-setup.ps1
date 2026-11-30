@@ -354,7 +354,7 @@ foreach ($pref in @(
 # Explicit exclusions for the CI paths too, in case real-time scanning is
 # switched back on (exclusions still apply then): the runner, its work and
 # tool cache, temp dirs and Go's build and module caches.
-foreach ($x in 'C:\actions-runner', 'C:\r', "$env:SystemRoot\Temp", 'C:\Users\cirun\AppData\Local\Temp',
+foreach ($x in 'C:\actions-runner', 'C:\r', 'C:\hostedtoolcache', "$env:SystemRoot\Temp", 'C:\Users\cirun\AppData\Local\Temp',
                'C:\Users\cirun\AppData\Local\go-build', 'C:\Users\cirun\go',
                "$env:SystemRoot\ServiceProfiles\NetworkService\AppData\Local") {
     try { Add-MpPreference -ExclusionPath $x -ErrorAction Stop } catch { Log "WARN: Defender exclusion $x : $_" }
@@ -365,26 +365,23 @@ try {
 } catch { Log "WARN: Get-MpComputerStatus: $_" }
 Log 'Defender scanning off'
 
-# Git for Windows, installed the way GitHub's runner images do
-# (actions/runner-images images/windows/scripts/build/Install-Git.ps1):
-# on PATH for cmd and PowerShell, symlinks on, Git LFS, no prompts.
-$gitExe = Join-Path $cfg 'Git-64-bit.exe'
-Log "installing $gitExe"
-$p = Start-Process $gitExe -PassThru -ArgumentList @(
-    '/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-', '/SUPPRESSMSGBOXES',
-    '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS', '/o:PathOption=CmdTools',
-    '/o:BashTerminalOption=ConHost', '/o:EnableSymlinks=Enabled', '/COMPONENTS=gitlfs',
-    '/LOG=C:\git-install.log')
-Wait-Step 'Git install' 600 $p
-$git = 'C:\Program Files\Git\cmd\git.exe'
-if (-not (Test-Path $git)) { throw "Git installed but $git is missing" }
+# Git for Windows as PortableGit, extracted to C:\Program Files\Git (as on
+# the image kept on a real host). Unlike MinGit it carries the full
+# usr\bin tools, GNU tar among them. The self-extracting archive takes one
+# plain argument string: Windows PowerShell 5.1 mangles quotes inside an
+# -ArgumentList array.
+$gitRoot = 'C:\Program Files\Git'
+$gitSfx = Join-Path $cfg 'PortableGit-64-bit.7z.exe'
+Log "extracting $gitSfx to $gitRoot"
+$p = Start-Process $gitSfx -PassThru -ArgumentList "-o`"$gitRoot`" -y"
+Wait-Step 'PortableGit extract' 600 $p
+$git = Join-Path $gitRoot 'cmd\git.exe'
+foreach ($f in $git, (Join-Path $gitRoot 'usr\bin\tar.exe')) {
+    if (-not (Test-Path $f)) { throw "PortableGit extract is missing $f" }
+}
 Run $git @('config', '--system', '--add', 'safe.directory', '*')
 Run $git @('config', '--system', 'core.longpaths', 'true')
 [Environment]::SetEnvironmentVariable('GCM_INTERACTIVE', 'Never', 'Machine')
-$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-if ($machinePath -notlike '*C:\Program Files\Git\bin*') {
-    [Environment]::SetEnvironmentVariable('Path', "$machinePath;C:\Program Files\Git\bin", 'Machine')
-}
 Log "git: $(& $git --version)"
 
 # CI jobs also expect the in-box tar.exe and Windows PowerShell 5.1.
@@ -410,19 +407,45 @@ Set-Reg "$cv\Policies\System" InactivityTimeoutSecs 0
 try { Set-SConfig -AutoLaunch $false -ErrorAction Stop } catch { Log "WARN: Set-SConfig: $_" }
 Log 'console auto-logon prerequisites set'
 
-# PowerShell 7 on the machine PATH: @actions/tool-cache unzips with pwsh
+# PowerShell 7 (the release zip) at C:\Program Files\PowerShell\7, on the
+# machine PATH below: @actions/tool-cache unzips with pwsh
 # (ZipFile.ExtractToDirectory) when it finds it, which is much faster than
 # Windows PowerShell 5.1's Expand-Archive.
-$pwshMsi = Join-Path $cfg 'PowerShell-x64.msi'
-Log "installing $pwshMsi"
-$p = Start-Process msiexec.exe -PassThru -ArgumentList @(
-    '/i', "`"$pwshMsi`"", '/qn', '/l*v', 'C:\pwsh-install.log',
-    'ADD_PATH=1', 'REGISTER_MANIFEST=1', 'USE_MU=0', 'ENABLE_MU=0',
-    'ENABLE_PSREMOTING=0', 'DISABLE_TELEMETRY=1', 'ADD_EXPLORER_CONTEXT_MENU_OPENPOWERSHELL=0')
-Wait-Step 'PowerShell 7 install' 300 $p
-$pwsh = 'C:\Program Files\PowerShell\7\pwsh.exe'
-if (-not (Test-Path $pwsh)) { throw "PowerShell 7 installed but $pwsh is missing" }
+$pwshDir = 'C:\Program Files\PowerShell\7'
+New-Item -ItemType Directory -Force -Path $pwshDir | Out-Null
+Run "$env:SystemRoot\System32\tar.exe" @('-xf', (Join-Path $cfg 'PowerShell-win-x64.zip'), '-C', $pwshDir)
+$pwsh = Join-Path $pwshDir 'pwsh.exe'
+if (-not (Test-Path $pwsh)) { throw "PowerShell 7 extract is missing $pwsh" }
 Log "pwsh: $(& $pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()')"
+
+# zstd and a current curl. System32's curl 8.8.0 fails TLS 1.2 handshakes
+# from these VMs (HTTP 000), so curl 8.23 goes first on the machine PATH.
+# Each zip holds one top-level folder; its contents are moved into place.
+function Expand-Flat([string]$zip, [string]$dest) {
+    $tmp = "C:\meda-unpack-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Force -Path $tmp, $dest | Out-Null
+    Run "$env:SystemRoot\System32\tar.exe" @('-xf', $zip, '-C', $tmp)
+    $top = @(Get-ChildItem $tmp)
+    if ($top.Count -ne 1 -or -not $top[0].PSIsContainer) { throw "$zip does not hold exactly one folder" }
+    Get-ChildItem $top[0].FullName | Move-Item -Destination $dest -Force
+    Remove-Item -Recurse -Force $tmp
+}
+Expand-Flat (Join-Path $cfg 'zstd-win64.zip') 'C:\Program Files\zstd'
+Expand-Flat (Join-Path $cfg 'curl-win64.zip') 'C:\Program Files\curl'
+foreach ($f in 'C:\Program Files\zstd\zstd.exe', 'C:\Program Files\curl\bin\curl.exe') {
+    if (-not (Test-Path $f)) { throw "missing $f" }
+}
+Log "zstd: $((& 'C:\Program Files\zstd\zstd.exe' -V) -join ' ')"
+Log "curl: $((& 'C:\Program Files\curl\bin\curl.exe' --version | Select-Object -First 1))"
+
+# Machine PATH as on the kept image: curl first (ahead of System32), then
+# Git\cmd, PowerShell 7 and zstd at the end. Meda's user-data sets the same.
+$machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+$parts = @('C:\Program Files\curl\bin') + ($machinePath -split ';' | Where-Object {
+        $_ -and $_ -notin 'C:\Program Files\curl\bin', 'C:\Program Files\Git\cmd', 'C:\Program Files\PowerShell\7', 'C:\Program Files\zstd'
+    }) + @('C:\Program Files\Git\cmd', 'C:\Program Files\PowerShell\7', 'C:\Program Files\zstd')
+[Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'Machine')
+Log "machine PATH: $($parts -join ';')"
 
 # GitHub Actions runner, baked in so provisioning can skip its ~100 MB
 # download. Version and layout are what the provisioner expects: the
@@ -456,10 +479,11 @@ Log 'Windows Time: NTP every 60 s, unlimited correction'
 # Runner tool cache with Go pre-seeded, so actions/setup-go finds it
 # instead of downloading and unzipping. Layout from @actions/tool-cache:
 # <cache>\go\<version>\x64 plus an empty <cache>\go\<version>\x64.complete.
-# RUNNER_TOOL_CACHE is what the runner uses for the cache (it falls back
-# to _work\_tool under its own install dir), so the cache is found
-# wherever the runner is installed.
-$toolCache = 'C:\actions-runner\_work\_tool'
+# The cache lives where GitHub's images keep it, C:\hostedtoolcache\windows.
+# The runner takes it from RUNNER_TOOL_CACHE, then AGENT_TOOLSDIRECTORY
+# (it falls back to _work\_tool under its own install dir); both are set,
+# so the cache is found wherever the runner is installed.
+$toolCache = 'C:\hostedtoolcache\windows'
 $goVersion = (Get-Content (Join-Path $cfg 'go-version.txt') -Raw).Trim()
 $goDir = Join-Path $toolCache "go\$goVersion\x64"
 $unpack = 'C:\meda-go-unpack'

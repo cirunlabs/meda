@@ -298,16 +298,22 @@ unattended; its helper files in `scripts/windows/` are a working example.
    `UserDataPlugin`. Leave out `CreateUserPlugin` and
    `SetUserSSHPublicKeysPlugin`, since meda's user-data creates `cirun`.
    Example: `scripts/windows/cloudbase-init.conf`.
-6. **CI tools**: Git for Windows (pinned, sha256-checked; installed with
-   the same options as GitHub's runner images, on PATH, `safe.directory
-   *`, long paths). The build fails if the in-box `tar.exe` or Windows
-   PowerShell 5.1 is missing. PowerShell 7 (pinned, on PATH), so
-   `@actions/tool-cache` unzips with pwsh instead of `Expand-Archive`.
-   A runner tool cache at `C:\actions-runner\_work\_tool`
-   (`RUNNER_TOOL_CACHE`, machine-wide) with Go pre-seeded, so
-   `actions/setup-go` for that version is a cache hit. Defender real-time
-   scanning is off and the CI paths are excluded, as on GitHub's runner
-   images; the image is ephemeral CI only.
+6. **CI tools**, each pinned by sha256 and copied in from the host (the
+   guest downloads nothing):
+   - PortableGit 2.56.1 at `C:\Program Files\Git` (full `usr\bin`,
+     GNU tar included), `safe.directory *`, long paths;
+   - PowerShell 7.7.0 at `C:\Program Files\PowerShell\7`, so
+     `@actions/tool-cache` unzips with pwsh instead of `Expand-Archive`;
+   - zstd 1.5.7 and curl 8.23.0. curl goes first on the machine PATH,
+     ahead of System32's 8.8.0, whose TLS 1.2 handshakes fail;
+   - the runner tool cache at `C:\hostedtoolcache\windows`
+     (`RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY`), with Go 1.26.11
+     seeded, so `actions/setup-go` for that version is a cache hit;
+   - the Actions runner 2.338.2 at `C:\actions-runner`.
+
+   The build fails if the in-box `tar.exe` or Windows PowerShell 5.1 is
+   missing. Defender real-time scanning is off and the CI paths are
+   excluded, as on GitHub's runner images; the image is ephemeral CI only.
 7. **Console auto-logon prerequisites** (Server Core): local passwords
    never expire, no logon banner, no Ctrl+Alt+Del or idle lock, sconfig
    not launched at logon. A provisioner that sets `AutoAdminLogon`,

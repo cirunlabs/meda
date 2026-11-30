@@ -83,8 +83,8 @@ with a screenshot (build) and the last serial lines in
 | NIC under cloud-hypervisor | NetKVM Code 43 ("miniport has detected an internal error") with offloads on (seen on a real host) | meda starts Windows VMs with `offload_tso=off,offload_ufo=off,offload_csum=off` |
 | Two first-boot Cloudbase-Init runs | The specialize run and the service overlapped and raced (seen on a real host) | Disjoint plugins: specialize sets only the hostname; the service applies network config and user-data. `--windows-autologon` therefore reboots once, 30 s after user-data ran |
 | sysprep arguments | Windows PowerShell 5.1 mangles quotes inside an `-ArgumentList` array (seen on a real host) | One plain argument string, answer file at a path without spaces (checked) |
-| CI tools | Git missing or off PATH; tar.exe or PowerShell 5.1 absent | Git 2.56.1 pinned by sha256 and installed with runner-images' options, then `git --version` from its install path; the configure stage fails if tar.exe or PowerShell 5.1 is missing. Each boot reports all three versions |
-| setup-go speed | Each job downloads Go and unzips it with Windows PowerShell 5.1 while Defender scans every file (minutes, seen on a real host) | Go pre-seeded in the runner tool cache (`RUNNER_TOOL_CACHE`), PowerShell 7 on PATH, Defender real-time off plus CI path exclusions. The qcow2 boot times both unzip methods |
+| CI tools | Git missing or off PATH; tar.exe or PowerShell 5.1 absent | PortableGit 2.56.1 pinned by sha256 and extracted to `C:\Program Files\Git`, then `git --version` and GNU tar checked; the configure stage fails if tar.exe or PowerShell 5.1 is missing. Each boot reports all three versions |
+| setup-go speed | Each job downloads Go and unzips it with Windows PowerShell 5.1 while Defender scans every file (minutes, seen on a real host) | Go pre-seeded in the runner tool cache (`C:\hostedtoolcache\windows`), PowerShell 7 on PATH, Defender real-time off plus CI path exclusions. The qcow2 boot times both unzip methods |
 | AutoLogonCount | The build's one-time autologon leaves AutoLogonCount=0, and Winlogon then ignores AutoAdminLogon (seen on a real host) | Removed before sysprep (checked), and deleted again by user-data |
 | Hostname | Renaming the machine while Cloudbase-Init's service created the user broke user creation (seen on a real host) | No run sets the hostname; specialize only extends the volume |
 | Console auto-logon | Winlogon drops AutoAdminLogon (expired or changed password), a banner, Ctrl+Alt+Del or sconfig holds the console | Passwords never expire, no banner, DisableCAD, no idle lock, sconfig off. The test sets the Winlogon values at run time, reboots, and requires `cirun` active on the console (`quser`) |
@@ -98,8 +98,8 @@ For a provisioner that configures GitHub Actions runners over SSH:
 | Item | Where | Notes |
 |---|---|---|
 | Actions runner 2.338.2 | `C:\actions-runner` (the release zip extracted; `config.cmd`, `run.cmd`, `bin\Runner.Listener.exe`) | `C:\actions-runner\.meda-runner-version` holds `2.338.2`. A provisioner whose runner version matches can skip the download and run `config.cmd` there. All users may write the directory |
-| Tool cache | `C:\actions-runner\_work\_tool`, `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY` set machine-wide | Go 1.26.11 seeded (`go\1.26.11\x64` plus `x64.complete`) |
-| Shells and tools | Windows PowerShell 5.1, PowerShell 7.6.10 (`pwsh` on PATH), Git 2.56.1, tar.exe | |
+| Tool cache | `C:\hostedtoolcache\windows`, `RUNNER_TOOL_CACHE` and `AGENT_TOOLSDIRECTORY` set machine-wide (as on GitHub's images) | Go 1.26.11 seeded (`go\1.26.11\x64` plus `x64.complete`) |
+| Shells and tools | Windows PowerShell 5.1, PowerShell 7.7.0, PortableGit 2.56.1 (GNU tar in `usr\bin`), zstd 1.5.7, curl 8.23.0 (first on PATH), tar.exe | Machine PATH: `curl\bin` first, then the system entries, then `Git\cmd`, `PowerShell\7`, `zstd` |
 | User | `cirun`, Administrators, meda's key in `administrators_authorized_keys` | Password random and unknown; set one at provision time for auto-logon |
 | Auto-logon | Set `AutoAdminLogon`, `DefaultUserName`, `DefaultPassword`, reboot | AutoLogonCount is removed in the image and again by user-data |
 | Clock | NTP every 60 s with unlimited correction | A restored clone keeps the template's time until the first poll |
