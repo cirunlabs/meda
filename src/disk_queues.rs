@@ -12,7 +12,7 @@
 use crate::error::{Error, Result};
 use serde_json::Value;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 /// One line per disk queue of the snapshot in `snap_dir` (its `state.json`
@@ -68,7 +68,7 @@ fn component_state(component: &Value) -> Value {
 /// Guest RAM as saved in `memory-ranges`: the memory table's ranges, back
 /// to back, in table order.
 struct GuestRam {
-    file: std::cell::RefCell<File>,
+    file: File,
     /// (guest address, length, offset in the file)
     ranges: Vec<(u64, u64, u64)>,
 }
@@ -84,10 +84,7 @@ impl GuestRam {
             offset += len;
         }
         let file = File::open(snap_dir.join("memory-ranges")).ok()?;
-        Some(Self {
-            file: file.into(),
-            ranges,
-        })
+        Some(Self { file, ranges })
     }
 
     fn read_u16(&self, gpa: u64) -> Option<u16> {
@@ -95,10 +92,8 @@ impl GuestRam {
             .ranges
             .iter()
             .find(|&&(base, len, _)| base <= gpa && gpa + 2 <= base + len)?;
-        let mut file = self.file.borrow_mut();
-        file.seek(SeekFrom::Start(offset + gpa - base)).ok()?;
         let mut b = [0u8; 2];
-        file.read_exact(&mut b).ok()?;
+        self.file.read_exact_at(&mut b, offset + gpa - base).ok()?;
         Some(u16::from_le_bytes(b))
     }
 }
