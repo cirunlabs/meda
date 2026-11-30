@@ -1,0 +1,103 @@
+name: Windows guest
+
+# Boots the private Windows Server image under meda on a KVM runner and
+# measures boot, network integrity, snapshot/restore and host memory
+# (tests/integration/windows.sh). Kept out of ci.yml: a Windows boot takes
+# minutes.
+#
+# The image is private: it is pulled with this run's GITHUB_TOKEN (read
+# packages only), by digest, and never written to the Actions cache. Jobs
+# run only for pushes and same-repository pull requests, so no token
+# reaches a fork.
+
+on:
+  push:
+    # integration/windows-memory: temporary, so the integration branch is
+    # tested without a pull request.
+    branches: ["integration/windows-memory"]
+  pull_request:
+    branches: ["main"]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: /dev/shm/target
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  WINDOWS_IMAGE: ghcr.io/cirunlabs/meda-windows-server-2025:eval-20261130@sha256:03033ec2943bedf1432006f881b1e7e59990171389945a67b58e7d07776999b5
+
+jobs:
+  windows:
+    name: Windows (${{ matrix.leg }})
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # This branch: cloud-hypervisor v54.1, balloon, sparse restore.
+          - leg: head
+            offloads: "off"
+            snapshot: "1"
+          # This branch with the NetKVM offload flags removed.
+          - leg: head-offloads-on
+            offloads: "on"
+            snapshot: ""
+          # Windows guests before the memory changes (v51.2).
+          - leg: base
+            ref: windows-guest
+            offloads: "off"
+            snapshot: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system packages
+        run: |
+          install() {
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              qemu-utils genisoimage iptables jq
+          }
+          install || { sudo apt-get update -qq && install; }
+
+      - uses: ./.github/actions/rust
+        with:
+          kind: test
+
+      - name: Build meda
+        run: |
+          cargo build --bin meda
+          cp "$CARGO_TARGET_DIR/debug/meda" "$RUNNER_TEMP/meda"
+          if [ -n "${{ matrix.ref }}" ]; then
+            git fetch -q --depth 1 origin "${{ matrix.ref }}"
+            git worktree add "$RUNNER_TEMP/base" FETCH_HEAD
+            CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" cargo build --manifest-path "$RUNNER_TEMP/base/Cargo.toml" --bin meda
+            cp "$RUNNER_TEMP/base-target/debug/meda" "$RUNNER_TEMP/meda-run"
+          else
+            cp "$RUNNER_TEMP/meda" "$RUNNER_TEMP/meda-run"
+          fi
+
+      - name: Give the runner user rw access to /dev/kvm
+        run: sudo setfacl -m u:${USER}:rw /dev/kvm
+
+      - name: Boot and measure
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ env.WINDOWS_IMAGE }}
+          PULL_MEDA: ${{ runner.temp }}/meda
+          MEDA: ${{ runner.temp }}/meda-run
+          MEDA_VM_DIR: ${{ runner.temp }}/vms
+          OFFLOADS: ${{ matrix.offloads }}
+          SNAPSHOT: ${{ matrix.snapshot }}
+        run: |
+          df -h / | tail -1
+          ./tests/integration/windows.sh
