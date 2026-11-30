@@ -249,6 +249,13 @@ ethernets:
     }
 }
 
+/// runcmd also sets up the CI tools the image carries (as on the image
+/// kept on a real host): curl 8.23 first on the machine PATH, ahead of
+/// System32's 8.8.0 whose TLS 1.2 handshakes fail from these VMs (HTTP
+/// 000); the runner tool cache at C:\hostedtoolcache\windows (as on
+/// GitHub's images); Git, PowerShell 7 and zstd on PATH; Defender
+/// real-time scanning off in these ephemeral VMs.
+///
 /// runcmd also deletes Winlogon's AutoLogonCount: the image install can
 /// leave it at 0, and then Winlogon ignores AutoAdminLogon, which
 /// interactive runners set at provision time (seen on a real host). cmd
@@ -297,6 +304,10 @@ write_files:
   - 'icacls.exe C:\ProgramData\ssh\administrators_authorized_keys /inheritance:r /grant *S-1-5-32-544:F /grant *S-1-5-18:F'
   - 'netsh.exe advfirewall firewall set rule name="OpenSSH SSH Server (sshd)" new profile=any'
   - 'reg.exe delete "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon" /v AutoLogonCount /f'
+  - 'powershell.exe -NoProfile -Command "$p=[Environment]::GetEnvironmentVariable(''Path'',''Machine''); [Environment]::SetEnvironmentVariable(''Path'', ''C:\Program Files\curl\bin;'' + $p, ''Machine'')"'
+  - 'setx.exe /M AGENT_TOOLSDIRECTORY C:\hostedtoolcache\windows'
+  - 'powershell.exe -NoProfile -Command "$p=[Environment]::GetEnvironmentVariable(''Path'',''Machine''); [Environment]::SetEnvironmentVariable(''Path'', $p + '';C:\Program Files\Git\cmd;C:\Program Files\PowerShell\7;C:\Program Files\zstd'', ''Machine'')"'
+  - 'powershell.exe -NoProfile -Command "Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue"'
 {autologon_cmd}"#
     )
 }
@@ -566,6 +577,29 @@ mod tests {
         ] {
             let runcmd = &ud[ud.find("runcmd:").unwrap()..];
             assert!(runcmd.contains(line), "{ud}");
+        }
+    }
+
+    #[test]
+    fn windows_user_data_sets_up_the_ci_tool_paths() {
+        let lines = [
+            // curl 8.23 ahead of System32's 8.8.0, whose TLS 1.2 handshakes fail.
+            r#"  - 'powershell.exe -NoProfile -Command "$p=[Environment]::GetEnvironmentVariable(''Path'',''Machine''); [Environment]::SetEnvironmentVariable(''Path'', ''C:\Program Files\curl\bin;'' + $p, ''Machine'')"'"#,
+            r#"  - 'setx.exe /M AGENT_TOOLSDIRECTORY C:\hostedtoolcache\windows'"#,
+            r#"  - 'powershell.exe -NoProfile -Command "$p=[Environment]::GetEnvironmentVariable(''Path'',''Machine''); [Environment]::SetEnvironmentVariable(''Path'', $p + '';C:\Program Files\Git\cmd;C:\Program Files\PowerShell\7;C:\Program Files\zstd'', ''Machine'')"'"#,
+            r#"  - 'powershell.exe -NoProfile -Command "Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue"'"#,
+        ];
+        for ud in [
+            GuestOs::Windows.default_user_data(KEY),
+            GuestOs::windows_autologon_user_data(KEY, PW),
+        ] {
+            let runcmd = &ud[ud.find("runcmd:").unwrap()..];
+            for line in lines {
+                assert!(
+                    runcmd.contains(&format!("{line}\n")),
+                    "{line} missing in {ud}"
+                );
+            }
         }
     }
 
