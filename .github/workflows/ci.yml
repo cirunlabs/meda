@@ -200,8 +200,9 @@ jobs:
           path: |
             /tmp/meda-clock
             /dev/shm/assets-restored-clock/images
+            /dev/shm/assets-restored-clock/store
             ~/.meda/ssh
-          key: meda-clock-template-${{ hashFiles('test_data/fast-template-user-data.yaml') }}-${{ steps.assets-key.outputs.key }}
+          key: meda-clock-image-template-${{ hashFiles('test_data/fast-template-user-data.yaml') }}-${{ steps.assets-key.outputs.key }}
 
       - uses: ./.github/actions/rust
         with:
