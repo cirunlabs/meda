@@ -1,0 +1,79 @@
+name: VM memory comparison
+
+# Benchmarks host memory and boot/restore times of Linux VMs for this
+# branch against main (tests/integration/memory-compare.sh), one runner
+# per leg. Informational: it reports numbers and never gates a merge.
+
+on:
+  push:
+    # integration/windows-memory: temporary, so the integration branch is
+    # measured without a pull request.
+    branches: ["integration/windows-memory"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: /dev/shm/target
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  compare:
+    name: Linux memory (${{ matrix.leg }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: head
+          - leg: main
+            ref: main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system packages
+        run: |
+          install() {
+            sudo NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              qemu-utils genisoimage iptables jq
+          }
+          install || { sudo apt-get update -qq && install; }
+
+      - uses: ./.github/actions/rust
+        with:
+          kind: test
+
+      - name: Build meda (${{ matrix.leg }})
+        run: |
+          src=.
+          if [ -n "${{ matrix.ref }}" ]; then
+            git fetch -q --depth 1 origin "${{ matrix.ref }}"
+            git worktree add "$RUNNER_TEMP/src" FETCH_HEAD
+            src="$RUNNER_TEMP/src"
+          fi
+          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --manifest-path "$src/Cargo.toml" --bin meda
+          cp "$RUNNER_TEMP/target/debug/meda" "$RUNNER_TEMP/meda"
+
+      # A udev rule, not an ACL: VMs cold-booted (as this user) after
+      # restores (as root) failed with "Permission denied" on /dev/kvm.
+      - name: Give every user rw access to /dev/kvm
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules > /dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Measure
+        env:
+          MEDA: ${{ runner.temp }}/meda
+          LABEL: ${{ matrix.leg }}
+          MEDA_DISK_SIZE: 10G
+        run: ./tests/integration/memory-compare.sh
