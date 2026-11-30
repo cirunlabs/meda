@@ -1034,7 +1034,10 @@ fn test_cli_run_restored_clock() {
             .arg(&key)
             .args(["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes"])
             .args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"])
-            .args(["-o", "LogLevel=ERROR", "-o", "ConnectTimeout=5"])
+            .args(["-o", "LogLevel=ERROR", "-o", "ConnectTimeout=2"])
+            // A session that stalls (seen when connecting the moment the
+            // guest resumes) is dropped after ~6 s and retried.
+            .args(["-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=2"])
             .arg(format!("cirun@{ip}"))
             .arg("echo ready; read x; date +%s.%N; cat /sys/devices/system/clocksource/clocksource0/current_clocksource; timedatectl show -p NTPSynchronized --value")
             .stdin(std::process::Stdio::piped())
