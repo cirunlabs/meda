@@ -96,6 +96,17 @@ collect_templates() {
   done
 }
 
+# The runner user's ACL on /dev/kvm (set once by the workflow) has been
+# seen disappearing mid-job. Record when, with the device node's inode
+# and change time, then put it back so the soak can go on.
+kvm_check() {
+  if ! getfacl -p /dev/kvm 2>/dev/null | grep -q "^user:$USER:rw"; then
+    echo "$(date -u +%FT%T.%N) kvm ACL missing before $1: $(stat -c 'inode=%i ctime=%z mode=%A owner=%U:%G' /dev/kvm)" | tee -a "$OUT/kvm-acl.log"
+    sudo setfacl -m "u:$USER:rw" /dev/kvm
+  fi
+}
+echo "$(date -u +%FT%T.%N) start: $(stat -c 'inode=%i ctime=%z mode=%A owner=%U:%G' /dev/kvm)" > "$OUT/kvm-acl.log"
+
 fails=0
 total=0
 for round in $(seq "$ROUNDS"); do
@@ -106,6 +117,7 @@ for round in $(seq "$ROUNDS"); do
   for i in $(seq "$PER_ROUND"); do
     vm="r${round}-${i}"
     vm_dir="$MEDA_VM_DIR/$vm"
+    kvm_check "$vm"
     t0=$(now)
     monitor "$vm_dir" "$t0" "$OUT/$vm.monitor" &
     mon=$!
@@ -127,10 +139,12 @@ for round in $(seq "$ROUNDS"); do
       result=ok
       # Keep the first good restore's logs of each round for comparison.
       [ "$i" -le 2 ] && collect "$vm" "$vm_dir" "$OUT/ok-$vm"
+      [ "$i" -eq 1 ] && collect_templates "$OUT/ok-$vm-templates"
     else
       result=FAIL
       fails=$((fails + 1))
       collect "$vm" "$vm_dir" "$OUT/fail-$vm"
+      collect_templates "$OUT/fail-$vm-templates"
     fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$round" "$i" "$vm" "$result" "$run_s" \
       "$ping" "$tcp" "$banner" "${state:--}" | tee -a "$RESULTS"
@@ -150,6 +164,7 @@ echo "restores: $total failures: $fails" | tee "$OUT/summary.txt"
 # Deleting a template and building it again: seen failing at start.
 tpl=$(basename "$(ls -d "$MEDA_VM_DIR"/__tpl_* | head -1)")
 "$MEDA" delete "$tpl" --json > "$OUT/rebuild-delete.out" 2>&1
+kvm_check rebuild-check
 RUST_LOG=meda=info "$MEDA" run "$IMAGE:latest" --name rebuild-check --json > "$OUT/rebuild.out" 2> "$OUT/rebuild.meda.log"
 echo "template rebuild after delete: exit $?" | tee -a "$OUT/summary.txt"
 collect_templates "$OUT/rebuild-templates"
