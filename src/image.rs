@@ -342,6 +342,32 @@ fn print_image_result(json: bool, message: String) -> Result<()> {
     Ok(())
 }
 
+/// Add registry login flags to an oras command. The token reaches oras on
+/// stdin (`--password-stdin`, see [`oras_spawn`]), never on its command
+/// line, which any local user can read.
+fn oras_login_args(cmd: &mut std::process::Command, token: Option<&str>) {
+    if token.is_some() {
+        cmd.args(["--username", "token", "--password-stdin"]);
+        cmd.stdin(std::process::Stdio::piped());
+    }
+}
+
+/// Start `cmd` and, when a token is set, write it to the child's stdin and
+/// close it.
+fn oras_spawn(
+    cmd: &mut std::process::Command,
+    token: Option<&str>,
+) -> std::io::Result<std::process::Child> {
+    let mut child = cmd.spawn()?;
+    if let Some(token) = token {
+        // Dropping stdin after the write closes it, so oras sees EOF.
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(token.as_bytes())?;
+        }
+    }
+    Ok(child)
+}
+
 /// Ask the registry which manifest digest `image_ref`'s tag points at.
 fn resolve_remote_digest(
     oras_path: &Path,
@@ -350,10 +376,10 @@ fn resolve_remote_digest(
 ) -> Result<String> {
     let mut cmd = std::process::Command::new(oras_path);
     cmd.args(["resolve", &image_ref.url()]);
-    if let Some(token) = token {
-        cmd.args(["--username", "token", "--password", token]);
-    }
-    let output = cmd.output()?;
+    oras_login_args(&mut cmd, token);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = oras_spawn(&mut cmd, token)?.wait_with_output()?;
     if !output.status.success() {
         return Err(Error::Other(format!(
             "ORAS pull failed: could not resolve digest: {}",
@@ -419,9 +445,7 @@ async fn pull_into(
     }
 
     // Add authentication if available
-    if let Some(token) = github_token {
-        cmd.args(["--username", "token", "--password", token]);
-    }
+    oras_login_args(&mut cmd, github_token);
 
     // Add progress and performance flags
     if !json {
@@ -429,7 +453,7 @@ async fn pull_into(
         println!("🔄 Downloading artifacts with ORAS...");
 
         // Use spawn to show real-time progress
-        let mut child = cmd.spawn()?;
+        let mut child = oras_spawn(&mut cmd, github_token)?;
         let status = child.wait()?;
 
         if !status.success() {
@@ -437,7 +461,9 @@ async fn pull_into(
         }
     } else {
         cmd.arg("--no-tty");
-        let output = cmd.output()?;
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = oras_spawn(&mut cmd, github_token)?.wait_with_output()?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -797,16 +823,14 @@ async fn push_to_oci_registry(
     cmd.args([
         "push",
         &image_ref_str,
-        "--username",
-        "token",
-        "--password",
-        github_token,
         "--artifact-type",
         "application/vnd.cirunlabs.meda.vm.v1",
         "--disable-path-validation",
         "--concurrency",
         &config.chunking.get_push_concurrency().to_string(),
     ]);
+
+    oras_login_args(&mut cmd, Some(github_token));
 
     // Set working directory to temp_dir so all file paths are relative
     cmd.current_dir(&temp_dir);
@@ -872,7 +896,7 @@ async fn push_to_oci_registry(
         );
 
         // Use spawn to show real-time progress
-        let mut child = cmd.spawn()?;
+        let mut child = oras_spawn(&mut cmd, Some(github_token))?;
         let status = child.wait()?;
 
         if !status.success() {
@@ -883,7 +907,9 @@ async fn push_to_oci_registry(
 
         println!("✅ Successfully pushed image to registry");
     } else {
-        let output = cmd.output()?;
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = oras_spawn(&mut cmd, Some(github_token))?.wait_with_output()?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2471,6 +2497,35 @@ mod tests {
             &run_opts(&r, DiskFormat::Qcow2, false),
         );
         assert_eq!(blocker, None);
+    }
+
+    #[test]
+    fn oras_token_goes_to_stdin_not_the_command_line() {
+        let mut cmd = std::process::Command::new("cat");
+        oras_login_args(&mut cmd, Some("example-registry-token"));
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, ["--username", "token", "--password-stdin"]);
+
+        // `cat` with no args echoes stdin: what oras would read.
+        let mut cat = std::process::Command::new("cat");
+        cat.stdout(std::process::Stdio::piped());
+        oras_login_args(&mut cat, None);
+        cat.stdin(std::process::Stdio::piped());
+        let out = oras_spawn(&mut cat, Some("example-registry-token"))
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert_eq!(out.stdout, b"example-registry-token");
+    }
+
+    #[test]
+    fn oras_without_a_token_gets_no_login_flags() {
+        let mut cmd = std::process::Command::new("oras");
+        oras_login_args(&mut cmd, None);
+        assert_eq!(cmd.get_args().count(), 0);
     }
 
     #[test]
