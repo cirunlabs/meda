@@ -1,8 +1,8 @@
 name: VM memory comparison
 
 # Benchmarks host memory and boot/restore times of Linux VMs for this
-# branch against main and v0.5.2 (tests/integration/memory-compare.sh), one runner
-# per leg. Informational: it reports numbers and never gates a merge.
+# branch against main and v0.5.2 (tests/integration/memory-compare.sh) on
+# one runner. Informational: it reports numbers and never gates a merge.
 
 on:
   push:
@@ -24,19 +24,11 @@ env:
 
 jobs:
   compare:
-    name: Linux memory (${{ matrix.leg }})
+    # All builds measured one after another on one runner, so runner
+    # differences do not show up as differences between builds.
+    name: Linux memory (head, main, v0.5.2)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - leg: head
-          - leg: main
-            ref: main
-          # The release production hosts run.
-          - leg: v0.5.2
-            ref: v0.5.2
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -54,16 +46,18 @@ jobs:
         with:
           kind: test
 
-      - name: Build meda (${{ matrix.leg }})
+      - name: Build meda (head, main, v0.5.2)
         run: |
-          src=.
-          if [ -n "${{ matrix.ref }}" ]; then
-            git fetch -q --depth 1 origin "${{ matrix.ref }}"
-            git worktree add "$RUNNER_TEMP/src" FETCH_HEAD
-            src="$RUNNER_TEMP/src"
-          fi
-          CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --manifest-path "$src/Cargo.toml" --bin meda
-          cp "$RUNNER_TEMP/target/debug/meda" "$RUNNER_TEMP/meda"
+          build() { # label src
+            CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --manifest-path "$2/Cargo.toml" --bin meda
+            cp "$RUNNER_TEMP/target/debug/meda" "$RUNNER_TEMP/meda-$1"
+          }
+          build head .
+          for ref in main v0.5.2; do
+            git fetch -q --depth 1 origin "$ref"
+            git worktree add "$RUNNER_TEMP/src-$ref" FETCH_HEAD
+            build "$ref" "$RUNNER_TEMP/src-$ref"
+          done
 
       # A udev rule, not an ACL: VMs cold-booted (as this user) after
       # restores (as root) failed with "Permission denied" on /dev/kvm.
@@ -76,7 +70,16 @@ jobs:
 
       - name: Measure
         env:
-          MEDA: ${{ runner.temp }}/meda
-          LABEL: ${{ matrix.leg }}
           MEDA_DISK_SIZE: 10G
-        run: ./tests/integration/memory-compare.sh
+        run: |
+          # head twice, first and last, to show drift over the job.
+          for leg in head main v0.5.2 head-again; do
+            bin="$RUNNER_TEMP/meda-${leg%-again}"
+            export MEDA_ASSET_DIR="$RUNNER_TEMP/assets-$leg" MEDA_VM_DIR="$RUNNER_TEMP/vms-$leg"
+            mkdir -p "$MEDA_ASSET_DIR"
+            # One base image download, hardlinked into every leg's assets.
+            [ -f "$RUNNER_TEMP/assets-head/ubuntu-base.raw" ] && ln -f "$RUNNER_TEMP/assets-head/ubuntu-base.raw" "$MEDA_ASSET_DIR/"
+            MEDA="$bin" LABEL="$leg" ./tests/integration/memory-compare.sh
+            # Stop this leg's VMs (templates included) before the next one.
+            "$bin" list --json | jq -r '.[].name' | while read -r vm; do "$bin" delete "$vm" --json > /dev/null || true; done
+          done
