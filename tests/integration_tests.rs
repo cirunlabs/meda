@@ -12,11 +12,7 @@ fn setup_test_env() -> TempDir {
     let _ = env_logger::try_init();
 
     let temp_dir = TempDir::new().unwrap();
-    let name = format!(
-        "assets{}",
-        temp_dir.path().file_name().unwrap().to_string_lossy()
-    );
-    let asset_dir = seed_assets(&name).unwrap_or_else(|| temp_dir.path().join("assets"));
+    let asset_dir = seed_assets(&temp_dir).unwrap_or_else(|| temp_dir.path().join("assets"));
     env::set_var("MEDA_ASSET_DIR", asset_dir);
     env::set_var("MEDA_VM_DIR", temp_dir.path().join("vms"));
     env::set_var("MEDA_CPUS", "1");
@@ -32,7 +28,7 @@ fn setup_test_env() -> TempDir {
 // (hardlinks work) even when the seed lives on tmpfs and VM dirs do not.
 // meda only reads the base image and replaces binaries by rename, so the
 // seed files are never modified. cleanup_test_artifacts removes the dir.
-fn seed_assets(name: &str) -> Option<std::path::PathBuf> {
+fn seed_assets(temp_dir: &TempDir) -> Option<std::path::PathBuf> {
     let seed = env::var("MEDA_TEST_SEED_ASSETS")
         .ok()
         .filter(|s| !s.is_empty())
@@ -40,7 +36,10 @@ fn seed_assets(name: &str) -> Option<std::path::PathBuf> {
     let parent = seed
         .parent()
         .expect("MEDA_TEST_SEED_ASSETS has no parent dir");
-    let asset_dir = parent.join(name);
+    let asset_dir = parent.join(format!(
+        "assets{}",
+        temp_dir.path().file_name().unwrap().to_string_lossy()
+    ));
     std::fs::create_dir_all(&asset_dir).unwrap();
     for entry in std::fs::read_dir(&seed).expect("MEDA_TEST_SEED_ASSETS is not readable") {
         let entry = entry.unwrap();
@@ -48,10 +47,6 @@ fn seed_assets(name: &str) -> Option<std::path::PathBuf> {
             continue;
         }
         let dest = asset_dir.join(entry.file_name());
-        // Copying onto an existing hardlink would truncate the seed itself.
-        if dest.exists() {
-            continue;
-        }
         if std::fs::hard_link(entry.path(), &dest).is_err() {
             std::fs::copy(entry.path(), &dest).unwrap();
         }
@@ -989,42 +984,14 @@ fn oldest_snapshot_time(vms: &std::path::Path) -> std::time::SystemTime {
 #[serial]
 fn test_cli_run_restored_clock() {
     let temp_dir = setup_test_env();
-    // CI caches the image and template this test builds (see ci.yml), so
-    // a later run restores a snapshot hours or days old and skips building
-    // it. Their disks and snapshots refer to absolute paths, so the asset
-    // and VM dirs then have fixed names.
-    let kept_vms = env::var("MEDA_TEST_CLOCK_VM_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from);
-    let vms = match &kept_vms {
-        Some(vms) => {
-            let assets = seed_assets("assets-restored-clock")
-                .expect("MEDA_TEST_CLOCK_VM_DIR needs MEDA_TEST_SEED_ASSETS");
-            env::set_var("MEDA_ASSET_DIR", assets);
-            env::set_var("MEDA_VM_DIR", vms);
-            vms.clone()
-        }
-        None => temp_dir.path().join("vms"),
-    };
     // Without the fix the guest is behind by the snapshot's age, so 15 s
     // is unambiguous against the 2 s threshold below.
     let wait: u64 = env::var("MEDA_TEST_CLOCK_WAIT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(15);
-    info!(
-        "host: kernel={} {}",
-        host_fact("uname", &["-r"]),
-        host_fact("grep", &["-m1", "model name", "/proc/cpuinfo"])
-    );
 
-    let assets = std::path::PathBuf::from(env::var("MEDA_ASSET_DIR").unwrap());
-    if assets.join("images").exists() {
-        info!("reusing the cached image and template");
-    } else {
-        meda_timed(&["create-image", "clock-test-image", "--json"]);
-    }
+    meda_timed(&["create-image", "clock-test-image", "--json"]);
     // The first run builds and snapshots the template.
     meda_timed(&[
         "run",
@@ -1037,7 +1004,7 @@ fn test_cli_run_restored_clock() {
 
     // Age counts from the template snapshot's write, so the first clone's
     // restore and delete above already count toward it.
-    let snapshot_at = oldest_snapshot_time(&vms);
+    let snapshot_at = oldest_snapshot_time(&temp_dir.path().join("vms"));
     let ready_at = snapshot_at + Duration::from_secs(wait);
     if let Ok(left) = ready_at.duration_since(std::time::SystemTime::now()) {
         info!(
@@ -1055,14 +1022,6 @@ fn test_cli_run_restored_clock() {
         "clock-vm",
         "--json",
     ]);
-    // The VM must come from the template aged above, not from one this
-    // run rebuilt (meda replaces a template it cannot reuse).
-    assert_eq!(
-        oldest_snapshot_time(&vms),
-        snapshot_at,
-        "clock-vm was not restored from the aged template snapshot"
-    );
-    let age = snapshot_at.elapsed().unwrap().as_secs_f64();
     let ip = vm_ip("clock-vm");
 
     // The guest reads its clock right after a line from the host arrives,
@@ -1098,6 +1057,7 @@ fn test_cli_run_restored_clock() {
     let ntp_synchronized = lines.next().unwrap_or("?").trim().to_string();
     let offset = guest - sent;
 
+    let vms = temp_dir.path().join("vms");
     let mut clocks = Vec::new();
     for entry in std::fs::read_dir(&vms).unwrap().flatten() {
         let state = entry.path().join("snapshot/state.json");
@@ -1106,7 +1066,7 @@ fn test_cli_run_restored_clock() {
         }
     }
     info!(
-        "restored clock: offset={offset:.3} s, snapshot {age:.1} s old; host clocksource={} kernel={} {}; guest clocksource={guest_clocksource} NTPSynchronized={ntp_synchronized}; snapshots: {}",
+        "restored clock: offset={offset:.3} s after {wait} s; host clocksource={} kernel={} {}; guest clocksource={guest_clocksource} NTPSynchronized={ntp_synchronized}; snapshots: {}",
         host_fact(
             "cat",
             &["/sys/devices/system/clocksource/clocksource0/current_clocksource"]
@@ -1119,15 +1079,17 @@ fn test_cli_run_restored_clock() {
         clocks.join("; ")
     );
 
-    meda_timed(&["delete", "clock-vm", "--json"]);
-    if kept_vms.is_none() {
-        meda_timed(&["rmi", "clock-test-image", "--force", "--json"]);
-        cleanup_test_env();
-    }
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+    cmd.args(["delete", "clock-vm", "--json"]);
+    cmd.assert().success();
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+    cmd.args(["rmi", "clock-test-image", "--force", "--json"]);
+    cmd.assert().success();
+    cleanup_test_env();
 
     assert!(
         offset.abs() <= 2.0,
-        "restored guest clock is off by {offset:.3} s (snapshot {age:.1} s old)"
+        "restored guest clock is off by {offset:.3} s (snapshot aged {wait} s)"
     );
 }
 

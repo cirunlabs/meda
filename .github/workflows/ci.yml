@@ -190,33 +190,6 @@ jobs:
           path: ${{ env.SEED_DIR }}
           key: ${{ steps.assets-key.outputs.key }}
 
-      # test_cli_run_restored_clock keeps the image and template it builds
-      # under fixed paths; caching them lets later runs restore a snapshot
-      # hours or days old without building one and waiting for it to age.
-      # The VM dir path stays short: a template's API socket path under it
-      # must fit the 108-byte Unix socket limit. The key differs from the
-      # names of earlier caches that lacked the image store.
-      - name: Restored-clock cache key
-        if: matrix.group == 'vm-restored-clock'
-        id: clock-key
-        run: |
-          # The snapshot holds vCPU state (CPUID, TSC) taken from the host
-          # CPU, so only restore it on the same kind of host: kernel + CPU.
-          host="$(uname -r) $(grep -m1 'model name' /proc/cpuinfo)"
-          echo "host: $host"
-          echo "host=$(echo "$host" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore restored-clock template
-        if: matrix.group == 'vm-restored-clock'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            /tmp/meda-clock
-            /dev/shm/assets-restored-clock/images
-            /dev/shm/assets-restored-clock/store
-            ~/.meda/ssh
-          key: meda-restored-clock-image-template-${{ steps.clock-key.outputs.host }}-${{ hashFiles('test_data/fast-template-user-data.yaml') }}-${{ steps.assets-key.outputs.key }}
-
       - uses: ./.github/actions/rust
         with:
           kind: test
@@ -247,22 +220,7 @@ jobs:
       - name: Run integration tests (${{ matrix.group }})
         env:
           MEDA_TEST_SEED_ASSETS: ${{ matrix.seed && env.SEED_DIR || '' }}
-          MEDA_TEST_CLOCK_VM_DIR: ${{ matrix.group == 'vm-restored-clock' && '/tmp/meda-clock' || '' }}
         run: cargo test --test integration_tests -- ${{ matrix.tests }} --nocapture
-
-      - name: Prepare the restored-clock template for the cache
-        if: matrix.group == 'vm-restored-clock'
-        run: |
-          # cloud-hypervisor ran as root and wrote some of the files the
-          # cache step saves at the end of the job.
-          sudo chown -R "$USER" /tmp/meda-clock /dev/shm/assets-restored-clock ~/.meda
-          # The image's base disk is a copy of the seed's, and the seed is
-          # part of this cache's key: save a link to it, not 3 GB of disk.
-          for f in /dev/shm/assets-restored-clock/store/sha256/*/base.raw; do
-            [ -L "$f" ] && continue
-            cmp "$f" "$SEED_DIR/ubuntu-base.raw"
-            ln -sf "$SEED_DIR/ubuntu-base.raw" "$f"
-          done
 
       - name: Debug on test failure
         if: failure()
