@@ -47,6 +47,7 @@ SLACK_MS="${SLACK_MS:-100}"
 KEY="$HOME/.meda/ssh/id_ed25519"
 export MEDA_VM_DIR="${MEDA_VM_DIR:-$HOME/.meda/vms}"
 OUT=$(mktemp -d)
+TMP_OUT=$(mktemp -d)
 
 if [[ -n "${MEDA_TEST_SEED_ASSETS:-}" ]]; then
   export MEDA_ASSET_DIR="${MEDA_TEST_SEED_ASSETS%/}-memory"
@@ -176,16 +177,22 @@ time.sleep(0.5)
 # is when cloud-hypervisor reports the VM running, i.e. guest memory is
 # loaded and the vCPUs are resumed.
 restore() { # case vm
-  local start ip running end
+  local start ip running end pid
   start=$(now_ms)
   end=$((start + DEADLINE_S * 1000))
-  ip=$("$MEDA" restore "$2" --json | jq -r .host)
+  # `meda restore` returns only once the guest answers SSH (it sets the
+  # guest clock then), so "running" is watched while it is still busy.
+  "$MEDA" restore "$2" --json > "$TMP_OUT/$2.json" &
+  pid=$!
   until "$CH_REMOTE" --api-socket "$MEDA_VM_DIR/$2/api.sock" info 2>/dev/null |
     jq -e '.state == "Running"' >/dev/null; do
     (($(now_ms) < end)) || { echo "FAIL: $2 never running" >&2; return 1; }
     sleep 0.02
   done
   running=$(($(now_ms) - start))
+  wait "$pid"
+  ip=$(jq -r .host "$TMP_OUT/$2.json")
+  rm -f "$TMP_OUT/$2.json"
   wait_ssh "$ip"
   result "$2" 1 "$1" restore_ms "$running $(($(now_ms) - start))"
   case $2 in
