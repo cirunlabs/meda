@@ -5,10 +5,11 @@ name: Windows guest
 # (tests/integration/windows.sh). Kept out of ci.yml: a Windows boot takes
 # minutes.
 #
-# The image is private: it is pulled with this run's GITHUB_TOKEN (read
-# packages only), by digest, and never written to the Actions cache. Jobs
-# run only for pushes and same-repository pull requests, so no token
-# reaches a fork.
+# The image is private. It is pulled by digest with the GHCR_READ_TOKEN
+# repository secret (read:packages), only in the pull step, and never
+# written to the Actions cache. GitHub gives no repository secrets to
+# workflows run for fork pull requests, and the job runs only for pushes
+# and same-repository pull requests, so a fork never gets the image.
 
 on:
   push:
@@ -38,7 +39,6 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-      packages: read
     strategy:
       fail-fast: false
       matrix:
@@ -89,11 +89,33 @@ jobs:
       - name: Give the runner user rw access to /dev/kvm
         run: sudo setfacl -m u:${USER}:rw /dev/kvm
 
+      # The only step that sees the registry token. meda hands it to oras
+      # on stdin for each command and stores no login; the step still
+      # fails if any credential for ghcr.io was left in a config file.
+      - name: Pull the Windows image
+        env:
+          GITHUB_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+          IMAGE: ${{ env.WINDOWS_IMAGE }}
+        run: |
+          if [ -z "$GITHUB_TOKEN" ]; then
+            echo "::error::GHCR_READ_TOKEN is not set: no access to the private Windows image"
+            exit 1
+          fi
+          start=$(date +%s)
+          "$RUNNER_TEMP/meda" pull "$IMAGE" --json >/dev/null
+          echo "result pull_s=$(( $(date +%s) - start ))"
+          for f in "$HOME/.docker/config.json" "$HOME/.config/oras/config.json"; do
+            if [ -f "$f" ] && grep -q ghcr.io "$f"; then
+              echo "::error::a ghcr.io credential was left in $f"
+              rm -f "$f"
+              exit 1
+            fi
+          done
+
       - name: Boot and measure
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE: ${{ env.WINDOWS_IMAGE }}
-          PULL_MEDA: ${{ runner.temp }}/meda
+          SKIP_PULL: "1"
           MEDA: ${{ runner.temp }}/meda-run
           MEDA_VM_DIR: ${{ runner.temp }}/vms
           OFFLOADS: ${{ matrix.offloads }}

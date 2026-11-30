@@ -9,12 +9,14 @@
 #   MEDA       meda binary that runs the VMs
 #   PULL_MEDA  meda binary that pulls (default MEDA); it must accept a
 #              pinned digest
+#   SKIP_PULL  1: the image was pulled already (CI pulls it in its own
+#              step, the only one that sees the registry token)
 #   OFFLOADS   "off" (meda's NetKVM flags) or "on" (flags removed from
 #              the start script, the guest's defaults)
 #   SNAPSHOT   1: also build a template, restore clones of it and measure
 #
-# Requires: sudo NOPASSWD, jq, ssh, scp, iconv, python3, GITHUB_TOKEN with
-# read access to the image when it is private.
+# Requires: sudo NOPASSWD, jq, ssh, scp, iconv, python3, and unless
+# SKIP_PULL=1, GITHUB_TOKEN with read access to the image when it is private.
 
 set -euo pipefail
 
@@ -134,10 +136,12 @@ balloon_check() { # host
 }
 
 ch_version=$("${MEDA_ASSET_DIR:-$HOME/.meda/assets}/cloud-hypervisor" --version 2>/dev/null || echo "not installed yet")
-log "pulling $IMAGE"
-start=$(now_s)
-"$PULL_MEDA" pull "$IMAGE" --json >/dev/null
-result "pull_s=$(($(now_s) - start))"
+if [[ -z "${SKIP_PULL:-}" ]]; then
+  log "pulling $IMAGE"
+  start=$(now_s)
+  "$PULL_MEDA" pull "$IMAGE" --json >/dev/null
+  result "pull_s=$(($(now_s) - start))"
+fi
 
 # Cold boot: create, edit the NetKVM flags if asked, start.
 start=$(now_s)
