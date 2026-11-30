@@ -140,10 +140,6 @@ Linux-only, so Windows gets its own user-data.
 
 ## Open issues (not fixed on this branch)
 
-- `meda pull` loses the `os` key. Push writes metadata as
-  `meda.metadata.*` annotations, but pull builds a new manifest with only
-  `pulled_from`/`pulled_at` (`src/image.rs`, `convert_oras_artifacts_to_meda`),
-  so a pulled Windows image boots as Linux. Pull must read the annotations.
 - `meda stop` sends SIGTERM/SIGKILL to cloud-hypervisor, a hard
   power-off. For Windows (and `create-image --from-vm`) a graceful
   `ch-remote power-button` with a timeout would avoid dirty NTFS volumes.

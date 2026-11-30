@@ -321,6 +321,21 @@ pub async fn pull(
         return Err(e);
     }
 
+    // The image's own metadata (`os`, so a Windows image boots as Windows)
+    // travels as `meda.metadata.*` manifest annotations; keep it.
+    let remote = match pulled_metadata(&oras_path, &image_ref, &digest, github_token.as_deref()) {
+        Ok(m) => m,
+        Err(e) => {
+            fs::remove_dir_all(&staging).ok();
+            return Err(e);
+        }
+    };
+    if !remote.is_empty() {
+        let mut manifest = ImageManifest::load(&staging)?;
+        merge_pulled_metadata(&mut manifest.metadata, remote);
+        manifest.save(&staging)?;
+    }
+
     crate::image_store::install(config, &image_ref, &digest, &staging)?;
 
     print_image_result(
@@ -366,6 +381,64 @@ fn oras_spawn(
         }
     }
     Ok(child)
+}
+
+/// Registry reference for the manifest `digest` of `image_ref`'s repository.
+fn digest_ref(image_ref: &ImageRef, digest: &str) -> String {
+    format!(
+        "{}/{}/{}@{}",
+        image_ref.registry, image_ref.org, image_ref.name, digest
+    )
+}
+
+/// The `meda.metadata.*` annotations of manifest `digest` (the one being
+/// pulled, not whatever the tag points at by now).
+fn pulled_metadata(
+    oras_path: &Path,
+    image_ref: &ImageRef,
+    digest: &str,
+    token: Option<&str>,
+) -> Result<HashMap<String, String>> {
+    let mut cmd = std::process::Command::new(oras_path);
+    cmd.args(["manifest", "fetch", &digest_ref(image_ref, digest)]);
+    oras_login_args(&mut cmd, token);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = oras_spawn(&mut cmd, token)?.wait_with_output()?;
+    if !output.status.success() {
+        return Err(Error::Other(format!(
+            "ORAS pull failed: could not read the image manifest: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(metadata_from_annotations(&output.stdout))
+}
+
+/// `meda.metadata.KEY=VALUE` annotations of an OCI manifest, as KEY -> VALUE.
+fn metadata_from_annotations(manifest_json: &[u8]) -> HashMap<String, String> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(manifest_json) else {
+        return HashMap::new();
+    };
+    v.get("annotations")
+        .and_then(|a| a.as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, val)| {
+            Some((
+                k.strip_prefix("meda.metadata.")?.to_string(),
+                val.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// The pushed image's metadata wins, except what this pull itself records.
+fn merge_pulled_metadata(local: &mut HashMap<String, String>, remote: HashMap<String, String>) {
+    for (k, v) in remote {
+        if !k.starts_with("pulled_") {
+            local.insert(k, v);
+        }
+    }
 }
 
 /// Ask the registry which manifest digest `image_ref`'s tag points at.
@@ -416,10 +489,7 @@ async fn pull_into(
     json: bool,
 ) -> Result<()> {
     // Pull by digest, not by tag: the tag may move again mid-download.
-    let image_ref_str = format!(
-        "{}/{}/{}@{}",
-        image_ref.registry, image_ref.org, image_ref.name, digest
-    );
+    let image_ref_str = digest_ref(image_ref, digest);
 
     // Use ORAS to pull artifacts to temp directory with enhanced concurrency
     let mut cmd = std::process::Command::new(oras_path);
@@ -2956,6 +3026,54 @@ mod tests {
         assert!(local_dir.to_string_lossy().contains("cirunlabs"));
         assert!(local_dir.to_string_lossy().contains("ubuntu"));
         assert!(local_dir.to_string_lossy().contains("v1.0"));
+    }
+
+    #[test]
+    fn pulled_image_keeps_pushed_os() {
+        let json = br#"{"annotations":{"meda.metadata.os":"windows","meda.metadata.arch":"amd64","org.opencontainers.image.created":"x"}}"#;
+        let remote = metadata_from_annotations(json);
+        assert_eq!(remote.get("os").map(String::as_str), Some("windows"));
+        assert!(!remote.contains_key("org.opencontainers.image.created"));
+        let mut local = HashMap::from([
+            ("pulled_from".to_string(), "ghcr.io/o/n:t".to_string()),
+            ("os".to_string(), "ubuntu".to_string()),
+        ]);
+        merge_pulled_metadata(&mut local, remote);
+        assert_eq!(local.get("os").map(String::as_str), Some("windows"));
+        assert_eq!(
+            local.get("pulled_from").map(String::as_str),
+            Some("ghcr.io/o/n:t")
+        );
+        assert_eq!(
+            crate::guest::GuestOs::of_metadata(&local),
+            crate::guest::GuestOs::Windows
+        );
+    }
+
+    #[test]
+    fn pushed_pulled_keys_do_not_overwrite_this_pull() {
+        let remote = metadata_from_annotations(
+            br#"{"annotations":{"meda.metadata.pulled_from":"elsewhere","meda.metadata.pulled_at":"1"}}"#,
+        );
+        let mut local = HashMap::from([("pulled_from".to_string(), "here".to_string())]);
+        merge_pulled_metadata(&mut local, remote);
+        assert_eq!(local.get("pulled_from").map(String::as_str), Some("here"));
+        assert!(!local.contains_key("pulled_at"));
+    }
+
+    #[test]
+    fn manifest_without_meda_annotations_adds_nothing() {
+        assert!(metadata_from_annotations(br#"{"annotations":{"a":"b"}}"#).is_empty());
+        assert!(metadata_from_annotations(b"not json").is_empty());
+    }
+
+    #[test]
+    fn manifest_is_fetched_by_the_digest_that_was_pulled() {
+        let image_ref = local_ref("win");
+        assert_eq!(
+            digest_ref(&image_ref, DIGEST_A),
+            format!("ghcr.io/example/win@{DIGEST_A}")
+        );
     }
 
     #[test]

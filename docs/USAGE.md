@@ -385,8 +385,6 @@ All of it has only been unit-tested (no KVM where it was written):
 - The 900 s template SSH wait.
 
 Known gaps:
-- `meda pull` drops the `os` key: pushed images carry it as an annotation
-  that pull does not read. A pulled Windows image boots as Linux.
 - `meda stop` kills the hypervisor process. For Windows that is a hard
   power-off, so `create-image --from-vm` captures a dirty NTFS volume.
 - The REST API's run endpoint has no disk-format option.
