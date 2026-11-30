@@ -1013,6 +1013,11 @@ fn test_cli_run_restored_clock() {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(15);
+    info!(
+        "host: kernel={} {}",
+        host_fact("uname", &["-r"]),
+        host_fact("grep", &["-m1", "model name", "/proc/cpuinfo"])
+    );
 
     let assets = std::path::PathBuf::from(env::var("MEDA_ASSET_DIR").unwrap());
     if assets.join("images").exists() {

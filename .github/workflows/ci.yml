@@ -196,6 +196,16 @@ jobs:
       # The VM dir path stays short: a template's API socket path under it
       # must fit the 108-byte Unix socket limit. The key differs from the
       # names of earlier caches that lacked the image store.
+      - name: Restored-clock cache key
+        if: matrix.group == 'vm-restored-clock'
+        id: clock-key
+        run: |
+          # The snapshot holds vCPU state (CPUID, TSC) taken from the host
+          # CPU, so only restore it on the same kind of host: kernel + CPU.
+          host="$(uname -r) $(grep -m1 'model name' /proc/cpuinfo)"
+          echo "host: $host"
+          echo "host=$(echo "$host" | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
       - name: Restore restored-clock template
         if: matrix.group == 'vm-restored-clock'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -205,7 +215,7 @@ jobs:
             /dev/shm/assets-restored-clock/images
             /dev/shm/assets-restored-clock/store
             ~/.meda/ssh
-          key: meda-restored-clock-image-template-${{ hashFiles('test_data/fast-template-user-data.yaml') }}-${{ steps.assets-key.outputs.key }}
+          key: meda-restored-clock-image-template-${{ steps.clock-key.outputs.host }}-${{ hashFiles('test_data/fast-template-user-data.yaml') }}-${{ steps.assets-key.outputs.key }}
 
       - uses: ./.github/actions/rust
         with:
