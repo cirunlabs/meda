@@ -2127,8 +2127,13 @@ cd "{}"
   > "{}/ch.log" 2>&1 &
 echo $! > "{}/pid"
 
-# Wait until the VM runs
-{}"#,
+# Check if command started successfully
+sleep 2
+if ! ps -p $(cat "{}/pid" 2>/dev/null) &>/dev/null; then
+  echo "ERROR: Cloud Hypervisor failed to start. Check log: {}/ch.log" >&2
+  exit 1
+fi
+"#,
         vm_dir.display(),
         config.ch_bin.display(),
         vm_dir.display(),
@@ -2147,7 +2152,8 @@ echo $! > "{}/pid"
         device_section,
         vm_dir.display(),
         vm_dir.display(),
-        crate::util::ch_start_wait(&vm_dir, crate::util::CH_START_TIMEOUT),
+        vm_dir.display(),
+        vm_dir.display()
     );
 
     let start_script_path = vm_dir.join("start.sh");
