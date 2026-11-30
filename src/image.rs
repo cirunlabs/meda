@@ -250,6 +250,7 @@ pub async fn pull(
     let default_registry = registry.unwrap_or("ghcr.io");
     let default_org = org.unwrap_or("cirunlabs");
 
+    let (image, pinned) = split_pinned_digest(image)?;
     let image_ref = ImageRef::parse(image, default_registry, default_org)?;
 
     if !json {
@@ -269,7 +270,12 @@ pub async fn pull(
     // Resolve the tag to the registry's manifest digest. The digest names
     // the immutable store directory, so a tag that moved gets new files
     // instead of overwriting the ones existing VMs and templates overlay.
-    let digest = match resolve_remote_digest(&oras_path, &image_ref, github_token.as_deref()) {
+    // A pinned digest is pulled as is; the tag then points at it.
+    let resolved = match pinned {
+        Some(d) => Ok(d),
+        None => resolve_remote_digest(&oras_path, &image_ref, github_token.as_deref()),
+    };
+    let digest = match resolved {
         Ok(d) => d,
         Err(e) if existing.is_some() => {
             // Offline or registry error: keep using what we have.
@@ -442,6 +448,18 @@ fn merge_pulled_metadata(local: &mut HashMap<String, String>, remote: HashMap<St
 }
 
 /// Ask the registry which manifest digest `image_ref`'s tag points at.
+/// Split `image[:tag]@sha256:<hex>` into the image reference and the
+/// digest it is pinned to. A reference without `@` is not pinned.
+fn split_pinned_digest(image: &str) -> Result<(&str, Option<String>)> {
+    match image.split_once('@') {
+        None => Ok((image, None)),
+        Some((reference, digest)) if crate::image_store::is_digest(digest) => {
+            Ok((reference, Some(digest.to_string())))
+        }
+        Some(_) => Err(Error::InvalidImageName(image.to_string())),
+    }
+}
+
 fn resolve_remote_digest(
     oras_path: &Path,
     image_ref: &ImageRef,
@@ -3038,6 +3056,22 @@ mod tests {
         assert_eq!(image_ref.org, "cirunlabs");
         assert_eq!(image_ref.name, "ubuntu");
         assert_eq!(image_ref.tag, "latest");
+    }
+
+    #[test]
+    fn test_pull_ref_pins_a_digest_after_the_tag() {
+        let hex = "03033ec2943bedf1432006f881b1e7e59990171389945a67b58e7d07776999b5";
+        let pinned = format!("ghcr.io/org/win:eval@sha256:{hex}");
+        let (image, digest) = split_pinned_digest(&pinned).unwrap();
+        assert_eq!(image, "ghcr.io/org/win:eval");
+        assert_eq!(digest, Some(format!("sha256:{hex}")));
+
+        assert_eq!(
+            split_pinned_digest("ghcr.io/org/win:eval").unwrap(),
+            ("ghcr.io/org/win:eval", None)
+        );
+        assert!(split_pinned_digest("ghcr.io/org/win:eval@sha256:../../etc").is_err());
+        assert!(split_pinned_digest("ghcr.io/org/win:eval@md5:abc").is_err());
     }
 
     #[test]
