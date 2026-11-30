@@ -353,17 +353,13 @@ sudo bash -c '
   chmod 0644 "{vmdir}/pid"
 '
 
-sleep 2
-if ! sudo kill -0 "$(cat "{vmdir}/pid" 2>/dev/null)" 2>/dev/null; then
-  echo "ERROR: Cloud Hypervisor failed to start. Check log: {vmdir}/ch.log" >&2
-  exit 1
-fi
-# CH ran as root under the netns, so its API socket is owned by
+{wait}# CH ran as root under the netns, so its API socket is owned by
 # root. Relax perms so later ch-remote calls from the unprivileged
 # user (meda snapshot, meda get, etc.) can talk to it.
 sudo chmod 0666 "{vmdir}/api.sock" 2>/dev/null || true
 "#,
         vmdir = vm_dir.display(),
+        wait = crate::util::ch_start_wait(&vm_dir, crate::util::CH_START_TIMEOUT),
         disk = crate::util::disk_flags(&vm_dir),
         netns = netns_spec.netns,
         ch = config.ch_bin.display(),
