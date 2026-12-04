@@ -78,7 +78,7 @@ with a screenshot (build) and the last serial lines in
 | Static IP | NetworkConfigPlugin needs the adapter by MAC; DHCP never answers | netplan v2 with `match.macaddress`; if the plugin fails in specialize it is not marked done, so the service retries at boot. `meda-boot` reports the IP on serial |
 | Keys | sshd ignores `administrators_authorized_keys` with a loose ACL | `icacls /inheritance:r`, SYSTEM and Administrators only, by SID |
 | SSH ready | sshd up but the key or IP missing | `meda-boot: ready` only when sshd runs, the key exists and Cloudbase-Init finished; SSH must answer 30 s later |
-| Clock | Restored clones keep the template's time; there is no NTP in the test netns | Measured: `guest clock: Ns off the host`. Timezone and RTC are both UTC. Not fixed |
+| Clock | Restored clones keep the template's time; there is no NTP in the test netns | Measured: `guest clock: Ns off the host`. Timezone and RTC are both UTC. Not fixed. `meda restore` sets the clock of a Linux guest only and leaves a Windows guest's clock alone |
 | Snapshot/restore | Hyper-V enlightenment state across restore is not covered by cloud-hypervisor's docs | Template watched while meda builds it; the restored clone must answer SSH within 60 s |
 | NIC under cloud-hypervisor | NetKVM Code 43 ("miniport has detected an internal error") with offloads on (seen on a real host) | meda starts Windows VMs with `offload_tso=off,offload_ufo=off,offload_csum=off` |
 | Two first-boot Cloudbase-Init runs | The specialize run and the service overlapped and raced (seen on a real host) | Disjoint plugins: specialize sets only the hostname; the service applies network config and user-data. `--windows-autologon` therefore reboots once, 30 s after user-data ran |

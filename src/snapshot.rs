@@ -107,7 +107,8 @@ pub async fn snapshot(config: &Config, name: &str, json: bool) -> Result<()> {
 /// netns, waits for the api socket, and fires `ch-remote resume`
 /// asynchronously, then sets the guest's wall clock to the host's (see
 /// [`crate::guest_clock`]) as soon as its sshd answers, 1-3 s later once
-/// CH finishes paging in the snapshot's memory.
+/// CH finishes paging in the snapshot's memory. A Windows guest's clock
+/// is left as it was in the snapshot.
 pub async fn restore(config: &Config, name: &str, json: bool) -> Result<()> {
     let vm_dir = config.vm_dir(name);
     if !vm_dir.exists() {
@@ -249,8 +250,12 @@ pub async fn restore(config: &Config, name: &str, json: bool) -> Result<()> {
 
     // The guest wakes up with the clock it had when the snapshot was
     // taken; nothing may use the VM before that is corrected.
-    crate::guest_clock::step(config, &netns_spec.netns_ip)?;
-    info!("guest clock set after {}ms", _t0.elapsed().as_millis());
+    if crate::guest::GuestOs::of_vm(&vm_dir).clock_step_on_restore() {
+        crate::guest_clock::step(config, &netns_spec.netns_ip)?;
+        info!("guest clock set after {}ms", _t0.elapsed().as_millis());
+    } else {
+        info!("the clock of a Windows guest is not set after restore");
+    }
 
     if json {
         let out = serde_json::json!({

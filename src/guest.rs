@@ -108,6 +108,13 @@ impl GuestOs {
         None
     }
 
+    /// Whether `meda restore` sets this guest's wall clock to the host's
+    /// with [`crate::guest_clock::step`]. That step is a Linux shell
+    /// command, so a Windows guest keeps the clock of its snapshot.
+    pub fn clock_step_on_restore(self) -> bool {
+        self == GuestOs::Linux
+    }
+
     /// user-data meda puts on the `cidata` seed ISO when the caller gives
     /// none: user `cirun`, administrator, logging in with `public_key`.
     pub fn default_user_data(self, public_key: &str) -> String {
@@ -421,6 +428,22 @@ mod tests {
 
         config.windows_snapshot = true;
         assert_eq!(GuestOs::Windows.snapshot_blocker(&config), None);
+    }
+
+    // The clock step is a Linux shell command run over SSH.
+    #[test]
+    fn restore_sets_the_clock_of_linux_guests_and_leaves_windows_alone() {
+        let tmp = TempDir::new().unwrap();
+        // A VM made before the OS was recorded is a Linux guest.
+        assert!(GuestOs::of_vm(tmp.path()).clock_step_on_restore());
+        GuestOs::Linux.record(tmp.path()).unwrap();
+        assert!(GuestOs::of_vm(tmp.path()).clock_step_on_restore());
+
+        GuestOs::Windows.record(tmp.path()).unwrap();
+        assert!(
+            !GuestOs::of_vm(tmp.path()).clock_step_on_restore(),
+            "restore would send the Linux clock step to a Windows guest"
+        );
     }
 
     const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAexample cirun@example.com";
