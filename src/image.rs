@@ -18,6 +18,10 @@ pub struct RunOptions<'a> {
     pub user_data_path: Option<&'a str>,
     pub no_start: bool,
     pub resources: crate::vm::VmResources,
+    pub disk_format: crate::util::DiskFormat,
+    /// Windows only: auto-login as `cirun` with a fresh per-VM password,
+    /// for interactive-mode runners. Always cold-boots.
+    pub windows_autologon: bool,
 }
 
 /// Whether `run` should take the legacy cold-boot path instead of the
@@ -33,8 +37,11 @@ pub struct ImageInfo {
     pub name: String,
     pub tag: String,
     pub registry: String,
+    pub org: String,
     pub size: String,
     pub created: String,
+    /// Guest OS (`linux` or `windows`), see [`crate::guest::GuestOs`].
+    pub os: String,
 }
 
 #[derive(Serialize)]
@@ -314,6 +321,21 @@ pub async fn pull(
         return Err(e);
     }
 
+    // The image's own metadata (`os`, so a Windows image boots as Windows)
+    // travels as `meda.metadata.*` manifest annotations; keep it.
+    let remote = match pulled_metadata(&oras_path, &image_ref, &digest, github_token.as_deref()) {
+        Ok(m) => m,
+        Err(e) => {
+            fs::remove_dir_all(&staging).ok();
+            return Err(e);
+        }
+    };
+    if !remote.is_empty() {
+        let mut manifest = ImageManifest::load(&staging)?;
+        merge_pulled_metadata(&mut manifest.metadata, remote);
+        manifest.save(&staging)?;
+    }
+
     crate::image_store::install(config, &image_ref, &digest, &staging)?;
 
     print_image_result(
@@ -335,6 +357,90 @@ fn print_image_result(json: bool, message: String) -> Result<()> {
     Ok(())
 }
 
+/// Add registry login flags to an oras command. The token reaches oras on
+/// stdin (`--password-stdin`, see [`oras_spawn`]), never on its command
+/// line, which any local user can read.
+fn oras_login_args(cmd: &mut std::process::Command, token: Option<&str>) {
+    if token.is_some() {
+        cmd.args(["--username", "token", "--password-stdin"]);
+        cmd.stdin(std::process::Stdio::piped());
+    }
+}
+
+/// Start `cmd` and, when a token is set, write it to the child's stdin and
+/// close it.
+fn oras_spawn(
+    cmd: &mut std::process::Command,
+    token: Option<&str>,
+) -> std::io::Result<std::process::Child> {
+    let mut child = cmd.spawn()?;
+    if let Some(token) = token {
+        // Dropping stdin after the write closes it, so oras sees EOF.
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(token.as_bytes())?;
+        }
+    }
+    Ok(child)
+}
+
+/// Registry reference for the manifest `digest` of `image_ref`'s repository.
+fn digest_ref(image_ref: &ImageRef, digest: &str) -> String {
+    format!(
+        "{}/{}/{}@{}",
+        image_ref.registry, image_ref.org, image_ref.name, digest
+    )
+}
+
+/// The `meda.metadata.*` annotations of manifest `digest` (the one being
+/// pulled, not whatever the tag points at by now).
+fn pulled_metadata(
+    oras_path: &Path,
+    image_ref: &ImageRef,
+    digest: &str,
+    token: Option<&str>,
+) -> Result<HashMap<String, String>> {
+    let mut cmd = std::process::Command::new(oras_path);
+    cmd.args(["manifest", "fetch", &digest_ref(image_ref, digest)]);
+    oras_login_args(&mut cmd, token);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = oras_spawn(&mut cmd, token)?.wait_with_output()?;
+    if !output.status.success() {
+        return Err(Error::Other(format!(
+            "ORAS pull failed: could not read the image manifest: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(metadata_from_annotations(&output.stdout))
+}
+
+/// `meda.metadata.KEY=VALUE` annotations of an OCI manifest, as KEY -> VALUE.
+fn metadata_from_annotations(manifest_json: &[u8]) -> HashMap<String, String> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(manifest_json) else {
+        return HashMap::new();
+    };
+    v.get("annotations")
+        .and_then(|a| a.as_object())
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, val)| {
+            Some((
+                k.strip_prefix("meda.metadata.")?.to_string(),
+                val.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// The pushed image's metadata wins, except what this pull itself records.
+fn merge_pulled_metadata(local: &mut HashMap<String, String>, remote: HashMap<String, String>) {
+    for (k, v) in remote {
+        if !k.starts_with("pulled_") {
+            local.insert(k, v);
+        }
+    }
+}
+
 /// Ask the registry which manifest digest `image_ref`'s tag points at.
 fn resolve_remote_digest(
     oras_path: &Path,
@@ -343,10 +449,10 @@ fn resolve_remote_digest(
 ) -> Result<String> {
     let mut cmd = std::process::Command::new(oras_path);
     cmd.args(["resolve", &image_ref.url()]);
-    if let Some(token) = token {
-        cmd.args(["--username", "token", "--password", token]);
-    }
-    let output = cmd.output()?;
+    oras_login_args(&mut cmd, token);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let output = oras_spawn(&mut cmd, token)?.wait_with_output()?;
     if !output.status.success() {
         return Err(Error::Other(format!(
             "ORAS pull failed: could not resolve digest: {}",
@@ -383,10 +489,7 @@ async fn pull_into(
     json: bool,
 ) -> Result<()> {
     // Pull by digest, not by tag: the tag may move again mid-download.
-    let image_ref_str = format!(
-        "{}/{}/{}@{}",
-        image_ref.registry, image_ref.org, image_ref.name, digest
-    );
+    let image_ref_str = digest_ref(image_ref, digest);
 
     // Use ORAS to pull artifacts to temp directory with enhanced concurrency
     let mut cmd = std::process::Command::new(oras_path);
@@ -412,9 +515,7 @@ async fn pull_into(
     }
 
     // Add authentication if available
-    if let Some(token) = github_token {
-        cmd.args(["--username", "token", "--password", token]);
-    }
+    oras_login_args(&mut cmd, github_token);
 
     // Add progress and performance flags
     if !json {
@@ -422,7 +523,7 @@ async fn pull_into(
         println!("🔄 Downloading artifacts with ORAS...");
 
         // Use spawn to show real-time progress
-        let mut child = cmd.spawn()?;
+        let mut child = oras_spawn(&mut cmd, github_token)?;
         let status = child.wait()?;
 
         if !status.success() {
@@ -430,7 +531,9 @@ async fn pull_into(
         }
     } else {
         cmd.arg("--no-tty");
-        let output = cmd.output()?;
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = oras_spawn(&mut cmd, github_token)?.wait_with_output()?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -790,16 +893,14 @@ async fn push_to_oci_registry(
     cmd.args([
         "push",
         &image_ref_str,
-        "--username",
-        "token",
-        "--password",
-        github_token,
         "--artifact-type",
         "application/vnd.cirunlabs.meda.vm.v1",
         "--disable-path-validation",
         "--concurrency",
         &config.chunking.get_push_concurrency().to_string(),
     ]);
+
+    oras_login_args(&mut cmd, Some(github_token));
 
     // Set working directory to temp_dir so all file paths are relative
     cmd.current_dir(&temp_dir);
@@ -865,7 +966,7 @@ async fn push_to_oci_registry(
         );
 
         // Use spawn to show real-time progress
-        let mut child = cmd.spawn()?;
+        let mut child = oras_spawn(&mut cmd, Some(github_token))?;
         let status = child.wait()?;
 
         if !status.success() {
@@ -876,7 +977,9 @@ async fn push_to_oci_registry(
 
         println!("✅ Successfully pushed image to registry");
     } else {
-        let output = cmd.output()?;
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = oras_spawn(&mut cmd, Some(github_token))?.wait_with_output()?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1258,86 +1361,71 @@ pub async fn remove(
     Ok(())
 }
 
-/// List cached images
-pub async fn list(config: &Config, json: bool) -> Result<()> {
-    config.ensure_dirs()?;
-
+/// Every image in the local store, with its guest OS.
+pub fn collect_images(config: &Config) -> Result<Vec<ImageInfo>> {
     let images_dir = config.asset_dir.join("images");
-
-    if !images_dir.exists() {
-        if json {
-            println!("[]");
-        } else {
-            info!("No images found");
-        }
-        return Ok(());
-    }
-
     let mut images = Vec::new();
-
-    // Walk through registry/org/name/tag structure
-    for registry_entry in fs::read_dir(&images_dir)? {
-        let registry_entry = registry_entry?;
-        let registry_path = registry_entry.path();
-
-        if registry_path.is_dir() {
-            let registry_name = registry_path
-                .file_name()
-                .unwrap()
-                .to_string_lossy()
-                .replace("_", ".");
-
-            for org_entry in fs::read_dir(&registry_path)? {
-                let org_entry = org_entry?;
-                let org_path = org_entry.path();
-
-                if org_path.is_dir() {
-                    for name_entry in fs::read_dir(&org_path)? {
-                        let name_entry = name_entry?;
-                        let name_path = name_entry.path();
-
-                        if name_path.is_dir() {
-                            for tag_entry in fs::read_dir(&name_path)? {
-                                let tag_entry = tag_entry?;
-                                let tag_path = tag_entry.path();
-
-                                if tag_path.is_dir() {
-                                    if let Ok(manifest) = ImageManifest::load(&tag_path) {
-                                        // Calculate total size of artifacts
-                                        let mut total_size = 0u64;
-                                        let artifact_dir = crate::image_store::artifact_dir(
-                                            config, &tag_path, &manifest,
-                                        );
-                                        for artifact_file in manifest.artifacts.values() {
-                                            let artifact_path = artifact_dir.join(artifact_file);
-                                            if let Ok(metadata) = fs::metadata(&artifact_path) {
-                                                total_size += metadata.len();
-                                            }
-                                        }
-
-                                        let size = format!(
-                                            "{:.2} MB",
-                                            total_size as f64 / 1024.0 / 1024.0
-                                        );
-                                        let created_str =
-                                            crate::util::format_timestamp(manifest.created);
-
-                                        images.push(ImageInfo {
-                                            name: manifest.name,
-                                            tag: manifest.tag,
-                                            registry: registry_name.clone(),
-                                            size,
-                                            created: created_str,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
+    if !images_dir.exists() {
+        return Ok(images);
+    }
+    let dirs = |p: &Path| -> Result<Vec<PathBuf>> {
+        let mut v = Vec::new();
+        for e in fs::read_dir(p)? {
+            let path = e?.path();
+            if path.is_dir() {
+                v.push(path);
+            }
+        }
+        Ok(v)
+    };
+    // registry/org/name/tag
+    for registry_path in dirs(&images_dir)? {
+        let registry_name = registry_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .replace("_", ".");
+        for org_path in dirs(&registry_path)? {
+            for name_path in dirs(&org_path)? {
+                for tag_path in dirs(&name_path)? {
+                    let Ok(manifest) = ImageManifest::load(&tag_path) else {
+                        continue;
+                    };
+                    let artifact_dir =
+                        crate::image_store::artifact_dir(config, &tag_path, &manifest);
+                    let total_size: u64 = manifest
+                        .artifacts
+                        .values()
+                        .filter_map(|f| fs::metadata(artifact_dir.join(f)).ok())
+                        .map(|m| m.len())
+                        .sum();
+                    // A tag dir only points at its store digest; the image's
+                    // metadata lives in the store copy of the manifest.
+                    let metadata = ImageManifest::load(&artifact_dir)
+                        .map(|m| m.metadata)
+                        .unwrap_or_else(|_| manifest.metadata.clone());
+                    images.push(ImageInfo {
+                        name: manifest.name,
+                        tag: manifest.tag,
+                        registry: registry_name.clone(),
+                        org: manifest.org,
+                        size: format!("{:.2} MB", total_size as f64 / 1024.0 / 1024.0),
+                        created: crate::util::format_timestamp(manifest.created),
+                        os: crate::guest::GuestOs::of_metadata(&metadata)
+                            .as_str()
+                            .to_string(),
+                    });
                 }
             }
         }
     }
+    Ok(images)
+}
+
+/// List cached images
+pub async fn list(config: &Config, json: bool) -> Result<()> {
+    config.ensure_dirs()?;
+    let images = collect_images(config)?;
 
     if json {
         println!("{}", serde_json::to_string_pretty(&images)?);
@@ -1345,14 +1433,14 @@ pub async fn list(config: &Config, json: bool) -> Result<()> {
         info!("No images found");
     } else {
         println!(
-            "{:<20} {:<10} {:<15} {:<12} {:<20}",
-            "name", "tag", "registry", "size", "created"
+            "{:<20} {:<10} {:<15} {:<12} {:<20} {:<8}",
+            "name", "tag", "registry", "size", "created", "os"
         );
-        println!("{}", "-".repeat(85));
+        println!("{}", "-".repeat(94));
         for image in images {
             println!(
-                "{:<20} {:<10} {:<15} {:<12} {:<20}",
-                image.name, image.tag, image.registry, image.size, image.created
+                "{:<20} {:<10} {:<15} {:<12} {:<20} {:<8}",
+                image.name, image.tag, image.registry, image.size, image.created, image.os
             );
         }
     }
@@ -1427,6 +1515,65 @@ fn calculate_directory_size(dir: &Path) -> Result<u64> {
     }
 
     Ok(size)
+}
+
+/// Import a raw disk image file (for example a Windows disk built with
+/// QEMU) as a local image for guest `os`.
+pub async fn create_from_disk(
+    config: &Config,
+    disk: &Path,
+    os: crate::guest::GuestOs,
+    image_ref: &ImageRef,
+    json: bool,
+) -> Result<()> {
+    // A qcow2 file starts with these magic bytes. meda's image store keeps
+    // raw base disks (overlays name `raw` as their backing format), so a
+    // qcow2 here would boot as garbage.
+    let mut magic = [0u8; 4];
+    std::io::Read::read_exact(&mut fs::File::open(disk)?, &mut magic).ok();
+    if &magic == b"QFI\xfb" {
+        return Err(Error::Other(format!(
+            "{} is a qcow2 file; convert it first: qemu-img convert -O raw {} disk.raw",
+            disk.display(),
+            disk.display()
+        )));
+    }
+
+    let image_dir = crate::image_store::staging_dir(config)?;
+    crate::util::copy_sparse(disk, &image_dir.join("base.raw"))?;
+
+    let mut artifacts = HashMap::new();
+    artifacts.insert("base_image".to_string(), "base.raw".to_string());
+    let mut metadata = HashMap::new();
+    metadata.insert(crate::guest::OS_KEY.to_string(), os.as_str().to_string());
+    metadata.insert("arch".to_string(), "amd64".to_string());
+    metadata.insert("created_by".to_string(), "meda".to_string());
+
+    ImageManifest {
+        name: image_ref.name.clone(),
+        tag: image_ref.tag.clone(),
+        registry: image_ref.registry.clone(),
+        org: image_ref.org.clone(),
+        artifacts,
+        metadata,
+        created: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        digest: None,
+    }
+    .save(&image_dir)?;
+    crate::image_store::install_local(config, image_ref, &image_dir)?;
+
+    print_image_result(
+        json,
+        format!(
+            "Imported {} as {} image {}",
+            disk.display(),
+            os.as_str(),
+            image_ref.url()
+        ),
+    )
 }
 
 /// Create an image from an existing VM
@@ -1515,6 +1662,10 @@ pub async fn create_from_vm(
             let file_name = path.file_name().unwrap().to_string_lossy();
 
             match file_name.as_ref() {
+                // A Windows VM's user-data is per VM (its key, and with
+                // --windows-autologon its password); never bake it in.
+                "user-data"
+                    if crate::guest::GuestOs::of_vm(&vm_dir) == crate::guest::GuestOs::Windows => {}
                 "user-data" | "meta-data" | "network-config" => {
                     let dest = image_dir.join(&*file_name);
                     fs::copy(&path, &dest)?;
@@ -1530,6 +1681,10 @@ pub async fn create_from_vm(
     metadata.insert("source_vm".to_string(), vm_name.to_string());
     metadata.insert("created_by".to_string(), "meda".to_string());
     metadata.insert("type".to_string(), "vm_snapshot".to_string());
+    metadata.insert(
+        crate::guest::OS_KEY.to_string(),
+        crate::guest::GuestOs::of_vm(&vm_dir).as_str().to_string(),
+    );
 
     let manifest = ImageManifest {
         name: image_name.to_string(),
@@ -1627,13 +1782,12 @@ async fn run_instant_core(
 
     let slug = image_slug(&image_ref);
 
-    // VFIO passthrough devices cannot survive snapshot/restore: cloud-
-    // hypervisor fails to re-register the device BARs on restore
-    // ("bar 0 already used"). So a VM that requests devices skips the
-    // template/snapshot/clone fast path entirely and boots fresh from the
-    // image with the device attached. Slower first boot, but the only path
-    // that works for GPU passthrough.
-    if !options.resources.devices.is_empty() {
+    // A VM the fast path cannot serve skips the template/snapshot/clone
+    // path entirely and boots fresh from the image. Slower, but the only
+    // path that works for it.
+    let os = crate::guest::GuestOs::of_metadata(&local.manifest.metadata);
+    if let Some(reason) = fast_path_blocker(config, os, &options) {
+        eprintln!("meda run: cold-booting because {reason}");
         let instance = match options.vm_name {
             Some(n) => n.to_string(),
             None => format!(
@@ -1645,14 +1799,17 @@ async fn run_instant_core(
                     .as_millis()
             ),
         };
-        let user_data_path = write_default_fast_user_data(config)?;
+        let user_data_path = write_default_fast_user_data(config, os)?;
         let inst_opts = RunOptions {
             vm_name: Some(&instance),
             registry: options.registry,
             org: options.org,
-            user_data_path: Some(user_data_path.to_str().unwrap()),
+            // Auto-login VMs get user-data with their own password.
+            user_data_path: (!options.windows_autologon).then(|| user_data_path.to_str().unwrap()),
             no_start: false,
             resources: options.resources.clone(),
+            disk_format: options.disk_format,
+            windows_autologon: options.windows_autologon,
         };
         run_from_local(config, &image_ref, &local, inst_opts, true).await?;
         // Fresh-boot uses host-scoped tap networking, not the netns/veth
@@ -1675,7 +1832,7 @@ async fn run_instant_core(
         let _ = vm::delete(config, stale, true).await;
     }
     if !plan.ready {
-        let user_data_path = write_default_fast_user_data(config)?;
+        let user_data_path = write_default_fast_user_data(config, os)?;
         let tpl_opts = RunOptions {
             vm_name: Some(&template_name),
             registry: options.registry,
@@ -1683,9 +1840,11 @@ async fn run_instant_core(
             user_data_path: Some(user_data_path.to_str().unwrap()),
             no_start: false,
             resources: options.resources.clone(),
+            disk_format: options.disk_format,
+            windows_autologon: options.windows_autologon,
         };
         run_from_local(config, &image_ref, &local, tpl_opts, true).await?;
-        wait_template_ssh(config, &template_name).await?;
+        wait_template_ssh(config, &template_name, os, os.ssh_ready_timeout()).await?;
         crate::snapshot::snapshot(config, &template_name, true).await?;
         vm::stop(config, &template_name, true).await?;
     }
@@ -1714,6 +1873,33 @@ async fn run_instant_core(
         "netns": netns_spec.netns,
         "template": template_name,
     }))
+}
+
+/// Why `meda run` must cold-boot a fresh VM instead of restoring a clone
+/// of the image's template snapshot, or None when the fast path applies.
+pub fn fast_path_blocker(
+    config: &Config,
+    os: crate::guest::GuestOs,
+    options: &RunOptions<'_>,
+) -> Option<String> {
+    let resources = &options.resources;
+    let disk_format = options.disk_format;
+    // Restored clones share the template's memory and registry, so they
+    // would all share one auto-login password.
+    if options.windows_autologon {
+        return Some("--windows-autologon needs a fresh password per VM".to_string());
+    }
+    // VFIO passthrough devices cannot survive snapshot/restore: cloud-
+    // hypervisor fails to re-register the device BARs on restore
+    // ("bar 0 already used").
+    if !resources.devices.is_empty() {
+        return Some("VFIO devices do not survive snapshot/restore".to_string());
+    }
+    // Clones are qcow2 overlays on the template's qcow2 rootfs.
+    if disk_format == crate::util::DiskFormat::Raw {
+        return Some("the template fast path needs a qcow2 root disk, not raw".to_string());
+    }
+    os.snapshot_blocker(config)
 }
 
 /// What `meda run` should do about the hidden template for one image
@@ -1848,29 +2034,51 @@ fn image_slug(image_ref: &ImageRef) -> String {
 }
 
 /// Wait for the template VM's SSH to come up (bounded, single-shot
-/// probe per try, 120s total). Used once per image-template build.
-async fn wait_template_ssh(config: &Config, vm_name: &str) -> Result<()> {
+/// probe per try, `timeout` total). Used once per image-template build.
+/// Waits for sshd's banner and, for Windows, for the guest to report its
+/// first-boot setup done (GuestOs::boot_ready), so the snapshot holds a
+/// ready machine. Fails at once if the template's hypervisor exits.
+async fn wait_template_ssh(
+    config: &Config,
+    vm_name: &str,
+    os: crate::guest::GuestOs,
+    timeout: std::time::Duration,
+) -> Result<()> {
     use std::io::Read;
     use std::net::{SocketAddr, TcpStream};
     use std::time::{Duration, Instant};
 
-    let ip = vm::get_vm_ip(config, vm_name)?;
+    // The routable IP: the netns veth IP for a VM in its own netns (whose
+    // guest subnet exists only inside that netns), else the guest IP.
+    let ip = vm::get_routable_ip(config, vm_name)?;
     let addr: SocketAddr = format!("{ip}:22")
         .parse()
         .map_err(|e| Error::Other(format!("bad template IP {ip}: {e}")))?;
-    let deadline = Instant::now() + Duration::from_secs(120);
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(1)) {
             s.set_read_timeout(Some(Duration::from_secs(2))).ok();
             let mut buf = [0u8; 1];
-            if s.read(&mut buf).ok() == Some(1) {
+            if s.read(&mut buf).ok() == Some(1) && os.boot_ready(&config.vm_dir(vm_name)) {
                 return Ok(());
             }
         }
-        std::thread::sleep(Duration::from_millis(200));
+        if !vm::check_vm_running(config, vm_name)? {
+            return Err(Error::Other(format!(
+                "template VM {vm_name} stopped while booting; see {}",
+                config.vm_dir(vm_name).join("ch.log").display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(500));
     }
     Err(Error::Other(format!(
-        "template VM {vm_name} never reached SSH within 120s"
+        "template VM {vm_name} was not ready (sshd{}) within {}s",
+        if os == crate::guest::GuestOs::Windows {
+            " and meda-boot: ready"
+        } else {
+            ""
+        },
+        timeout.as_secs()
     )))
 }
 
@@ -1880,8 +2088,14 @@ async fn wait_template_ssh(config: &Config, vm_name: &str) -> Result<()> {
 /// without shipping a file in $CWD. The content is embedded at build
 /// time from `test_data/fast-template-user-data.yaml`; the user's SSH
 /// public key is substituted in on first use.
-fn write_default_fast_user_data(config: &Config) -> Result<PathBuf> {
+fn write_default_fast_user_data(config: &Config, os: crate::guest::GuestOs) -> Result<PathBuf> {
     let key = crate::ssh::ensure_ssh_keypair(config)?;
+    if os == crate::guest::GuestOs::Windows {
+        let path = config.asset_dir.join("windows-user-data.yaml");
+        fs::create_dir_all(&config.asset_dir)?;
+        fs::write(&path, os.default_user_data(&key.public_key))?;
+        return Ok(path);
+    }
     const TEMPLATE: &str = include_str!("../test_data/fast-template-user-data.yaml");
     // Swap in the runtime SSH key. The template ships with a stub pubkey
     // that belongs to this host's ~/.meda/ssh dir; other hosts need
@@ -1963,28 +2177,50 @@ async fn run_from_local(
 
     // Bootstrap only the hypervisor binaries (we already have the image)
     vm::bootstrap_binaries_only(config).await?;
+    let os = crate::guest::GuestOs::of_metadata(&manifest.metadata);
+    if options.windows_autologon {
+        if os != crate::guest::GuestOs::Windows {
+            return Err(Error::Other(
+                "--windows-autologon needs a Windows image".to_string(),
+            ));
+        }
+        if options.user_data_path.is_some() {
+            return Err(Error::Other(
+                "--windows-autologon writes its own user-data; drop --user-data".to_string(),
+            ));
+        }
+    }
+    os.ensure_firmware(config).await?;
 
     // Create VM directory
     fs::create_dir_all(&vm_dir)?;
 
     // Overlay the immutable store copy of the image, never the tag path.
     let source_image = local.base_image()?;
-    let vm_rootfs = vm_dir.join("rootfs.qcow2");
     if !json {
         info!(
-            "Creating qcow2 overlay (backing: {})",
+            "Creating {:?} root disk (base: {})",
+            options.disk_format,
             source_image.display()
         );
     }
     // Only override size if user requested non-default.
     // Otherwise inherit backing file size (matches old raw copy behavior).
-    let overlay_size = if options.resources.disk_size != config.disk_size {
-        Some(options.resources.disk_size.as_str())
-    } else {
-        None
-    };
-    crate::util::create_qcow2_overlay(&source_image, &vm_rootfs, overlay_size)?;
+    // Never smaller than the image itself (see grow_only_size).
+    let requested = (options.resources.disk_size != config.disk_size)
+        .then_some(options.resources.disk_size.as_str());
+    let overlay_size = crate::util::grow_only_size(requested, fs::metadata(&source_image)?.len());
+    if let (Some(r), None) = (requested, &overlay_size) {
+        log::warn!(
+            "disk size {r} is not larger than image {}; keeping the image's size",
+            image_ref.url()
+        );
+    }
+    options
+        .disk_format
+        .create_rootfs(&source_image, &vm_dir, overlay_size.as_deref())?;
     crate::image_store::record_vm_image(&vm_dir, local)?;
+    os.record(&vm_dir)?;
 
     // Copy user-data from image if it exists, but generate fresh meta-data and network-config
     for (artifact_type, artifact_file) in &manifest.artifacts {
@@ -2036,27 +2272,18 @@ async fn run_from_local(
         crate::util::write_string_to_file(&vm_dir.join("meta-data"), &meta_data)?;
     }
 
-    // User data - use provided or default
-    if let Some(path) = options.user_data_path {
+    // User data - auto-login (secret, owner-only), provided, or default
+    if options.windows_autologon {
+        let keypair = crate::ssh::ensure_ssh_keypair(config)?;
+        crate::util::write_private_file(
+            &vm_dir.join("user-data"),
+            &os.autologon_user_data(&keypair.public_key)?,
+        )?;
+    } else if let Some(path) = options.user_data_path {
         fs::copy(path, vm_dir.join("user-data"))?;
     } else if !vm_dir.join("user-data").exists() {
         let keypair = crate::ssh::ensure_ssh_keypair(config)?;
-        let default_user_data = format!(
-            r#"#cloud-config
-users:
-  - name: cirun
-    sudo: ALL=(ALL) NOPASSWD:ALL
-    passwd: $6$ep7LxhhmhQHf.TiY$qPJVJQCnPMnyFdmD0ymP7CH2dos0awET8JlSzDqoiK6AOQwDpx8fCLJ1C5c7nvkVJbIpQCOalC8l2BGkRzogM.
-    lock_passwd: false
-    inactive: false
-    groups: sudo
-    shell: /bin/bash
-    ssh_authorized_keys:
-      - {}
-ssh_pwauth: true
-"#,
-            keypair.public_key
-        );
+        let default_user_data = os.default_user_data(&keypair.public_key);
         crate::util::write_string_to_file(&vm_dir.join("user-data"), &default_user_data)?;
     }
 
@@ -2079,7 +2306,7 @@ ssh_pwauth: true
 
     // Add network-config if it doesn't exist
     if !ci_dir.join("network-config").exists() {
-        let network_config = crate::network::guest_network_config(&mac, &subnet);
+        let network_config = os.network_config(&mac, &subnet);
         crate::util::write_string_to_file(&ci_dir.join("network-config"), &network_config)?;
     }
 
@@ -2087,6 +2314,12 @@ ssh_pwauth: true
     let ci_iso = vm_dir.join("ci.iso");
     if !json {
         info!("Creating cloud-init configuration");
+    }
+    // The auto-login password is in the ISO: create it owner-only first,
+    // so genisoimage overwrites a 0600 file and it is never readable by
+    // other host users.
+    if options.windows_autologon {
+        crate::util::write_private_file(&ci_iso, "")?;
     }
     crate::util::run_command_quietly(
         "genisoimage",
@@ -2100,26 +2333,57 @@ ssh_pwauth: true
             ci_dir.to_str().unwrap(),
         ],
     )?;
-
-    // Setup networking
-    if !json {
-        info!("🌐 Setting up host networking");
+    if options.windows_autologon {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ci_iso, fs::Permissions::from_mode(0o600))?;
     }
-    crate::network::setup_networking(config, vm_name, &tap_name, &subnet).await?;
 
-    // Build device passthrough flags
-    let device_section = crate::util::device_flags(&options.resources.devices);
+    // Windows guests are reachable only through their own netns, the
+    // path `meda create` and restored clones use: the host reaches the
+    // guest at the veth's netns-side IP and nothing is added to the
+    // host's own firewall beyond per-veth FORWARD rules. Linux keeps the
+    // host-scoped tap this cold path has always used.
+    let start_script = if os == crate::guest::GuestOs::Windows {
+        if !json {
+            info!("🌐 Setting up VM network namespace");
+        }
+        let netns_spec = crate::netns::NetnsSpec::for_vm(vm_name);
+        netns_spec.save(&vm_dir)?;
+        crate::netns::create(&netns_spec, &subnet, &tap_name)?;
+        let has_devices = !options.resources.devices.is_empty();
+        vm::netns_start_script(
+            config,
+            &vm_dir,
+            &netns_spec.netns,
+            &vm::ChArgs {
+                boot: os.boot_flags(config, options.resources.cpus, has_devices),
+                memory: crate::util::memory_flag_value(&options.resources.memory, has_devices),
+                disk: options.disk_format.disk_flags(&vm_dir),
+                tap: tap_name.clone(),
+                mac: mac.clone(),
+                net_opts: os.net_flags().to_string(),
+                devices: crate::util::device_flags(&options.resources.devices),
+            },
+        )
+    } else {
+        // Setup networking
+        if !json {
+            info!("🌐 Setting up host networking");
+        }
+        crate::network::setup_networking(config, vm_name, &tap_name, &subnet).await?;
 
-    // Create start script
-    let start_script = format!(
-        r#"#!/bin/bash
+        // Build device passthrough flags
+        let device_section = crate::util::device_flags(&options.resources.devices);
+
+        // Create start script
+        format!(
+            r#"#!/bin/bash
 cd "{}"
 {} \
   --api-socket path={}/api.sock \
   --console off \
   --serial tty \
-  --kernel "{}" \
-  --cpus {} \
+  {} \
   --memory {} \
   {} \
   --net tap={},mac={} \
@@ -2129,26 +2393,27 @@ echo $! > "{}/pid"
 
 # Wait until the VM runs
 {}"#,
-        vm_dir.display(),
-        config.ch_bin.display(),
-        vm_dir.display(),
-        config.fw_bin.display(),
-        crate::util::cpus_flag_value(
-            options.resources.cpus,
-            !options.resources.devices.is_empty(),
-        ),
-        crate::util::memory_flag_value(
-            &options.resources.memory,
-            !options.resources.devices.is_empty(),
-        ),
-        crate::util::disk_flags(&vm_dir),
-        tap_name,
-        mac,
-        device_section,
-        vm_dir.display(),
-        vm_dir.display(),
-        crate::util::ch_start_wait(&vm_dir, crate::util::CH_START_TIMEOUT),
-    );
+            vm_dir.display(),
+            config.ch_bin.display(),
+            vm_dir.display(),
+            os.boot_flags(
+                config,
+                options.resources.cpus,
+                !options.resources.devices.is_empty(),
+            ),
+            crate::util::memory_flag_value(
+                &options.resources.memory,
+                !options.resources.devices.is_empty(),
+            ),
+            options.disk_format.disk_flags(&vm_dir),
+            tap_name,
+            mac,
+            device_section,
+            vm_dir.display(),
+            vm_dir.display(),
+            crate::util::ch_start_wait(&vm_dir, crate::util::CH_START_TIMEOUT),
+        )
+    };
 
     let start_script_path = vm_dir.join("start.sh");
     crate::util::write_string_to_file(&start_script_path, &start_script)?;
@@ -2202,6 +2467,130 @@ mod tests {
     use super::*;
     use std::env;
     use tempfile::TempDir;
+
+    use crate::guest::GuestOs;
+    use crate::util::DiskFormat;
+
+    fn run_opts(
+        r: &crate::vm::VmResources,
+        disk_format: DiskFormat,
+        windows_autologon: bool,
+    ) -> RunOptions<'static> {
+        RunOptions {
+            vm_name: None,
+            registry: None,
+            org: None,
+            user_data_path: None,
+            no_start: false,
+            resources: r.clone(),
+            disk_format,
+            windows_autologon,
+        }
+    }
+
+    #[test]
+    fn autologon_vm_cold_boots_even_with_windows_snapshots_opted_in() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        config.windows_snapshot = true;
+        let r = resources(2, "4G", "40G");
+        let opts = run_opts(&r, DiskFormat::Qcow2, true);
+        let reason = fast_path_blocker(&config, GuestOs::Windows, &opts).unwrap();
+        assert!(reason.contains("password"), "{reason}");
+    }
+
+    #[test]
+    fn plain_qcow2_vm_takes_the_fast_path() {
+        let tmp = TempDir::new().unwrap();
+        let r = resources(2, "1024M", "10G");
+        let blocker = fast_path_blocker(
+            &test_config(&tmp),
+            GuestOs::Linux,
+            &run_opts(&r, DiskFormat::Qcow2, false),
+        );
+        assert_eq!(blocker, None);
+    }
+
+    #[test]
+    fn raw_disk_vm_cold_boots_and_says_why() {
+        let tmp = TempDir::new().unwrap();
+        let r = resources(2, "1024M", "10G");
+        let reason = fast_path_blocker(
+            &test_config(&tmp),
+            GuestOs::Linux,
+            &run_opts(&r, DiskFormat::Raw, false),
+        )
+        .unwrap();
+        assert!(reason.contains("raw"), "{reason}");
+    }
+
+    #[test]
+    fn vm_with_devices_cold_boots() {
+        let tmp = TempDir::new().unwrap();
+        let mut r = resources(2, "1024M", "10G");
+        r.devices = vec!["/sys/bus/pci/devices/0000:01:00.0".to_string()];
+        let blocker = fast_path_blocker(
+            &test_config(&tmp),
+            GuestOs::Linux,
+            &run_opts(&r, DiskFormat::Qcow2, false),
+        );
+        assert!(blocker.is_some());
+    }
+
+    #[test]
+    fn windows_vm_cold_boots_unless_snapshots_are_opted_in() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(&tmp);
+        let r = resources(2, "4G", "40G");
+        config.windows_snapshot = false;
+        let reason = fast_path_blocker(
+            &config,
+            GuestOs::Windows,
+            &run_opts(&r, DiskFormat::Qcow2, false),
+        )
+        .unwrap();
+        assert!(
+            reason.contains(crate::guest::WINDOWS_SNAPSHOT_ENV),
+            "{reason}"
+        );
+
+        config.windows_snapshot = true;
+        let blocker = fast_path_blocker(
+            &config,
+            GuestOs::Windows,
+            &run_opts(&r, DiskFormat::Qcow2, false),
+        );
+        assert_eq!(blocker, None);
+    }
+
+    #[test]
+    fn oras_token_goes_to_stdin_not_the_command_line() {
+        let mut cmd = std::process::Command::new("cat");
+        oras_login_args(&mut cmd, Some("example-registry-token"));
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().to_string())
+            .collect();
+        assert_eq!(args, ["--username", "token", "--password-stdin"]);
+
+        // `cat` with no args echoes stdin: what oras would read.
+        let mut cat = std::process::Command::new("cat");
+        cat.stdout(std::process::Stdio::piped());
+        oras_login_args(&mut cat, None);
+        cat.stdin(std::process::Stdio::piped());
+        let out = oras_spawn(&mut cat, Some("example-registry-token"))
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert_eq!(out.stdout, b"example-registry-token");
+    }
+
+    #[test]
+    fn oras_without_a_token_gets_no_login_flags() {
+        let mut cmd = std::process::Command::new("oras");
+        oras_login_args(&mut cmd, None);
+        assert_eq!(cmd.get_args().count(), 0);
+    }
 
     #[test]
     fn test_use_cold_boot() {
@@ -2258,6 +2647,102 @@ mod tests {
         .save(&staged)
         .unwrap();
         crate::image_store::install(config, image_ref, digest, &staged).unwrap()
+    }
+
+    fn local_ref(name: &str) -> ImageRef {
+        ImageRef {
+            registry: "ghcr.io".to_string(),
+            org: "example".to_string(),
+            name: name.to_string(),
+            tag: "latest".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn imported_windows_disk_resolves_as_windows_image_with_that_disk() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let disk = tmp.path().join("win.raw");
+        fs::write(&disk, b"windows disk bytes").unwrap();
+        let image_ref = local_ref("win");
+
+        create_from_disk(
+            &config,
+            &disk,
+            crate::guest::GuestOs::Windows,
+            &image_ref,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let local = crate::image_store::resolve(&config, &image_ref).unwrap();
+        assert_eq!(
+            crate::guest::GuestOs::of_metadata(&local.manifest.metadata),
+            crate::guest::GuestOs::Windows
+        );
+        assert_eq!(
+            fs::read(local.base_image().unwrap()).unwrap(),
+            b"windows disk bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn collected_images_report_their_guest_os() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let disk = tmp.path().join("win.raw");
+        fs::write(&disk, b"windows disk bytes").unwrap();
+        create_from_disk(
+            &config,
+            &disk,
+            crate::guest::GuestOs::Windows,
+            &local_ref("win"),
+            true,
+        )
+        .await
+        .unwrap();
+        pull_into_store(&config, &local_ref("ubuntu"), DIGEST_A, b"linux disk");
+
+        let mut images = collect_images(&config).unwrap();
+        images.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let summary: Vec<(&str, &str, &str)> = images
+            .iter()
+            .map(|i| (i.name.as_str(), i.org.as_str(), i.os.as_str()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("ubuntu", "example", "linux"),
+                ("win", "example", "windows")
+            ]
+        );
+    }
+
+    #[test]
+    fn no_images_dir_means_no_images() {
+        let tmp = TempDir::new().unwrap();
+        assert!(collect_images(&test_config(&tmp)).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn importing_a_qcow2_disk_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(&tmp);
+        let disk = tmp.path().join("win.qcow2");
+        fs::write(&disk, b"QFI\xfb\0\0\0\x03rest").unwrap();
+
+        let err = create_from_disk(
+            &config,
+            &disk,
+            crate::guest::GuestOs::Windows,
+            &local_ref("win"),
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("qcow2"), "{err}");
     }
 
     /// Leave a template VM dir on disk as `meda run` does after building
@@ -2535,6 +3020,54 @@ mod tests {
         assert!(local_dir.to_string_lossy().contains("cirunlabs"));
         assert!(local_dir.to_string_lossy().contains("ubuntu"));
         assert!(local_dir.to_string_lossy().contains("v1.0"));
+    }
+
+    #[test]
+    fn pulled_image_keeps_pushed_os() {
+        let json = br#"{"annotations":{"meda.metadata.os":"windows","meda.metadata.arch":"amd64","org.opencontainers.image.created":"x"}}"#;
+        let remote = metadata_from_annotations(json);
+        assert_eq!(remote.get("os").map(String::as_str), Some("windows"));
+        assert!(!remote.contains_key("org.opencontainers.image.created"));
+        let mut local = HashMap::from([
+            ("pulled_from".to_string(), "ghcr.io/o/n:t".to_string()),
+            ("os".to_string(), "ubuntu".to_string()),
+        ]);
+        merge_pulled_metadata(&mut local, remote);
+        assert_eq!(local.get("os").map(String::as_str), Some("windows"));
+        assert_eq!(
+            local.get("pulled_from").map(String::as_str),
+            Some("ghcr.io/o/n:t")
+        );
+        assert_eq!(
+            crate::guest::GuestOs::of_metadata(&local),
+            crate::guest::GuestOs::Windows
+        );
+    }
+
+    #[test]
+    fn pushed_pulled_keys_do_not_overwrite_this_pull() {
+        let remote = metadata_from_annotations(
+            br#"{"annotations":{"meda.metadata.pulled_from":"elsewhere","meda.metadata.pulled_at":"1"}}"#,
+        );
+        let mut local = HashMap::from([("pulled_from".to_string(), "here".to_string())]);
+        merge_pulled_metadata(&mut local, remote);
+        assert_eq!(local.get("pulled_from").map(String::as_str), Some("here"));
+        assert!(!local.contains_key("pulled_at"));
+    }
+
+    #[test]
+    fn manifest_without_meda_annotations_adds_nothing() {
+        assert!(metadata_from_annotations(br#"{"annotations":{"a":"b"}}"#).is_empty());
+        assert!(metadata_from_annotations(b"not json").is_empty());
+    }
+
+    #[test]
+    fn manifest_is_fetched_by_the_digest_that_was_pulled() {
+        let image_ref = local_ref("win");
+        assert_eq!(
+            digest_ref(&image_ref, DIGEST_A),
+            format!("ghcr.io/example/win@{DIGEST_A}")
+        );
     }
 
     #[test]

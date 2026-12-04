@@ -42,6 +42,11 @@ pub async fn snapshot(config: &Config, name: &str, json: bool) -> Result<()> {
     if !vm_dir.exists() {
         return Err(Error::VmNotFound(name.to_string()));
     }
+    if let Some(reason) = crate::guest::GuestOs::of_vm(&vm_dir).snapshot_blocker(config) {
+        return Err(Error::Other(format!(
+            "cannot snapshot VM '{name}': {reason}"
+        )));
+    }
     if !vm::check_vm_running(config, name)? {
         return Err(Error::VmNotRunning(name.to_string()));
     }
@@ -102,7 +107,8 @@ pub async fn snapshot(config: &Config, name: &str, json: bool) -> Result<()> {
 /// netns, waits for the api socket, and fires `ch-remote resume`
 /// asynchronously, then sets the guest's wall clock to the host's (see
 /// [`crate::guest_clock`]) as soon as its sshd answers, 1-3 s later once
-/// CH finishes paging in the snapshot's memory.
+/// CH finishes paging in the snapshot's memory. A Windows guest's clock
+/// is left as it was in the snapshot.
 pub async fn restore(config: &Config, name: &str, json: bool) -> Result<()> {
     let vm_dir = config.vm_dir(name);
     if !vm_dir.exists() {
@@ -244,8 +250,12 @@ pub async fn restore(config: &Config, name: &str, json: bool) -> Result<()> {
 
     // The guest wakes up with the clock it had when the snapshot was
     // taken; nothing may use the VM before that is corrected.
-    crate::guest_clock::step(config, &netns_spec.netns_ip)?;
-    info!("guest clock set after {}ms", _t0.elapsed().as_millis());
+    if crate::guest::GuestOs::of_vm(&vm_dir).clock_step_on_restore() {
+        crate::guest_clock::step(config, &netns_spec.netns_ip)?;
+        info!("guest clock set after {}ms", _t0.elapsed().as_millis());
+    } else {
+        info!("the clock of a Windows guest is not set after restore");
+    }
 
     if json {
         let out = serde_json::json!({
@@ -328,6 +338,7 @@ pub async fn clone_template(
         "user-data",
         "start.sh",
         "devices",
+        crate::guest::OS_KEY,
         crate::image_store::VM_IMAGE_DIGEST_FILE,
     ] {
         let s = src.join(f);
@@ -532,6 +543,23 @@ fn dir_size(path: &Path) -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn snapshot_of_windows_vm_is_refused_with_the_opt_in_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut config = Config::new().unwrap();
+        config.vm_root = tmp.path().to_path_buf();
+        config.windows_snapshot = false;
+        let vm_dir = config.vm_dir("win");
+        fs::create_dir_all(&vm_dir).unwrap();
+        crate::guest::GuestOs::Windows.record(&vm_dir).unwrap();
+
+        let err = snapshot(&config, "win", true).await.unwrap_err();
+        assert!(
+            err.to_string().contains(crate::guest::WINDOWS_SNAPSHOT_ENV),
+            "{err}"
+        );
+    }
 
     #[test]
     fn dir_size_empty() {

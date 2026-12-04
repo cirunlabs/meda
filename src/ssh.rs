@@ -63,11 +63,59 @@ pub fn ensure_ssh_keypair(config: &Config) -> Result<SshKeyPair> {
     })
 }
 
+/// Arguments for an interactive `ssh` login as `cirun` to `host` with
+/// meda's key. Windows guests open PowerShell instead of OpenSSH for
+/// Windows' default shell, cmd.exe.
+pub fn login_args(config: &Config, host: &str, os: crate::guest::GuestOs) -> Vec<String> {
+    let key = config.ssh_dir().join("id_ed25519");
+    let mut args: Vec<String> = [
+        "-i",
+        &key.display().to_string(),
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "ConnectTimeout=30",
+    ]
+    .map(String::from)
+    .to_vec();
+    if os == crate::guest::GuestOs::Windows {
+        args.push("-t".to_string());
+    }
+    args.push(format!("cirun@{host}"));
+    if os == crate::guest::GuestOs::Windows {
+        args.extend(["powershell.exe".to_string(), "-NoLogo".to_string()]);
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serial_test::serial;
     use tempfile::TempDir;
+
+    #[test]
+    fn linux_login_is_a_plain_shell_with_meda_key() {
+        let config = Config::new().unwrap();
+        let args = login_args(&config, "10.0.0.2", crate::guest::GuestOs::Linux);
+        let key = config.ssh_dir().join("id_ed25519");
+        assert_eq!(args[..2], ["-i".to_string(), key.display().to_string()]);
+        assert_eq!(args.last().unwrap(), "cirun@10.0.0.2");
+    }
+
+    #[test]
+    fn windows_login_opens_powershell_on_a_tty() {
+        let config = Config::new().unwrap();
+        let args = login_args(&config, "10.0.0.2", crate::guest::GuestOs::Windows);
+        let dest = args.iter().position(|a| a == "cirun@10.0.0.2").unwrap();
+        assert!(args[..dest].contains(&"-t".to_string()), "{args:?}");
+        assert_eq!(
+            args[dest + 1..],
+            ["powershell.exe".to_string(), "-NoLogo".to_string()]
+        );
+    }
 
     #[test]
     #[serial]

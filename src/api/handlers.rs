@@ -477,12 +477,12 @@ pub async fn port_forward(
 pub async fn list_images(
     State(state): State<AppState>,
 ) -> Result<Json<ImageListResponse>, (StatusCode, Json<ApiError>)> {
-    match image::list(&state.config, true).await {
-        Ok(_) => {
-            // For now return empty list - implement proper image listing
+    match image::collect_images(&state.config) {
+        Ok(images) => {
+            let images: Vec<_> = images.into_iter().map(Into::into).collect();
             Ok(Json(ImageListResponse {
-                images: vec![],
-                count: 0,
+                count: images.len(),
+                images,
             }))
         }
         Err(e) => {
@@ -814,6 +814,8 @@ pub async fn run_from_image(
         user_data_path: request.user_data.as_deref(),
         no_start: request.no_start,
         resources,
+        disk_format: crate::util::DiskFormat::default(),
+        windows_autologon: false,
     };
 
     // The CLI's `meda run` defaults to the snapshot/restore fast path
@@ -1180,6 +1182,43 @@ async fn get_vm_details(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn images_endpoint_lists_store_images_with_their_os() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut config = crate::config::Config::new().unwrap();
+        config.asset_dir = tmp.path().join("assets");
+        config.vm_root = tmp.path().join("vms");
+        let disk = tmp.path().join("win.raw");
+        std::fs::write(&disk, b"windows disk").unwrap();
+        let image_ref = image::ImageRef {
+            registry: "ghcr.io".to_string(),
+            org: "example".to_string(),
+            name: "win".to_string(),
+            tag: "latest".to_string(),
+        };
+        image::create_from_disk(
+            &config,
+            &disk,
+            crate::guest::GuestOs::Windows,
+            &image_ref,
+            true,
+        )
+        .await
+        .unwrap();
+        let state = AppState {
+            config: std::sync::Arc::new(config),
+            admission: crate::admission::Admission::new(crate::admission::Budget::new(8, 4, 100)),
+        };
+
+        let Json(list) = list_images(State(state)).await.unwrap();
+
+        assert_eq!(list.count, 1);
+        let img = &list.images[0];
+        assert_eq!((img.name.as_str(), img.tag.as_str()), ("win", "latest"));
+        assert_eq!(img.os, "windows");
+        assert_eq!(img.org, "example");
+    }
 
     #[test]
     fn vm_info_from_summary_extracts_name_and_host() {

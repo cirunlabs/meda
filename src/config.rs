@@ -14,6 +14,16 @@ pub const FIRMWARE: PinnedBinary = PinnedBinary {
     sha256: "4a0a1e977368f6b15d2198a216bdedf9a350bf5e5ae07e29e695373ec16ad958",
 };
 
+/// UEFI firmware (EDK2 built for cloud-hypervisor) that Windows guests
+/// boot with. Tag ch-a54f262b09 is the build cloud-hypervisor v51.2's own
+/// CI uses (scripts/test-util.sh `OVMF_FW_TAG` at tag v51.2). Upstream
+/// publishes no checksum; the sha256 was computed from the release asset.
+/// Downloaded only when a Windows VM is created.
+pub const UEFI_FIRMWARE: PinnedBinary = PinnedBinary {
+    url: "https://github.com/cloud-hypervisor/edk2/releases/download/ch-a54f262b09/CLOUDHV.fd",
+    sha256: "0624c06c5d07cb8efe38806890ce7076c41c0902f2fcd5b2376f107033e3222b",
+};
+
 pub const CLOUD_HYPERVISOR: PinnedBinary = PinnedBinary {
     url: "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v51.2/cloud-hypervisor-static",
     sha256: "74db277a5c6bce0631ea9dfc3c8edccd0a499627ebb204d97b66c6d39f0036fd",
@@ -33,6 +43,8 @@ pub struct Config {
     pub oras_url: String,
     pub base_raw: PathBuf,
     pub fw_bin: PathBuf,
+    /// UEFI firmware for Windows guests ([`UEFI_FIRMWARE`]).
+    pub uefi_fw_bin: PathBuf,
     pub ch_bin: PathBuf,
     pub cr_bin: PathBuf,
     pub oras_bin: PathBuf,
@@ -40,6 +52,8 @@ pub struct Config {
     pub mem: String,
     pub disk_size: String,
     pub chunking: ChunkingConfig,
+    /// [`crate::guest::WINDOWS_SNAPSHOT_ENV`] is set to `1`.
+    pub windows_snapshot: bool,
 }
 
 impl Config {
@@ -63,6 +77,7 @@ impl Config {
 
         let base_raw = asset_dir.join("ubuntu-base.raw");
         let fw_bin = asset_dir.join("hypervisor-fw");
+        let uefi_fw_bin = asset_dir.join("CLOUDHV.fd");
         let ch_bin = asset_dir.join("cloud-hypervisor");
         let cr_bin = asset_dir.join("ch-remote");
         let oras_bin = asset_dir.join("oras");
@@ -104,6 +119,7 @@ impl Config {
             oras_url,
             base_raw,
             fw_bin,
+            uefi_fw_bin,
             ch_bin,
             cr_bin,
             oras_bin,
@@ -111,6 +127,7 @@ impl Config {
             mem,
             disk_size,
             chunking,
+            windows_snapshot: env::var(crate::guest::WINDOWS_SNAPSHOT_ENV).as_deref() == Ok("1"),
         })
     }
 

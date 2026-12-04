@@ -5,6 +5,7 @@ mod cli;
 mod config;
 mod error;
 mod gpt;
+mod guest;
 mod guest_clock;
 mod host_capacity;
 mod image;
@@ -185,11 +186,21 @@ async fn run() -> Result<()> {
             registry,
             org,
             from_vm,
+            from_disk,
+            os,
         } => {
             let default_registry = registry.as_deref().unwrap_or("ghcr.io");
             let default_org = org.as_deref().unwrap_or("cirunlabs");
 
-            if let Some(vm_name) = from_vm {
+            if let Some(disk) = from_disk {
+                let image_ref = image::ImageRef {
+                    registry: default_registry.to_string(),
+                    org: default_org.to_string(),
+                    name: name.clone(),
+                    tag: tag.clone(),
+                };
+                image::create_from_disk(&config, &disk, os, &image_ref, cli.json).await?;
+            } else if let Some(vm_name) = from_vm {
                 image::create_from_vm(
                     &config,
                     &vm_name,
@@ -224,6 +235,8 @@ async fn run() -> Result<()> {
             disk,
             device,
             cold,
+            disk_format,
+            windows_autologon,
             ssh,
         } => {
             let resources = vm::VmResources::from_config_with_overrides(
@@ -240,6 +253,8 @@ async fn run() -> Result<()> {
                 user_data_path: user_data.as_deref(),
                 no_start,
                 resources,
+                disk_format,
+                windows_autologon,
             };
             // `run_instant` allocates a timestamped VM name when
             // none is provided. With --ssh we need to know that
@@ -257,18 +272,9 @@ async fn run() -> Result<()> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("<vm>");
                 eprintln!("→ ssh cirun@{host}  (VM {vm_name}; keeps running after exit)");
+                let os = guest::GuestOs::of_vm(&config.vm_dir(vm_name));
                 let status = std::process::Command::new("ssh")
-                    .args([
-                        "-i",
-                        "/home/ubuntu/.meda/ssh/id_ed25519",
-                        "-o",
-                        "StrictHostKeyChecking=no",
-                        "-o",
-                        "UserKnownHostsFile=/dev/null",
-                        "-o",
-                        "ConnectTimeout=30",
-                        &format!("cirun@{host}"),
-                    ])
+                    .args(ssh::login_args(&config, host, os))
                     .status();
                 match status {
                     Ok(s) if s.success() => {}
