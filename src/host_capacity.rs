@@ -16,22 +16,29 @@ use std::path::Path;
 /// returns 0 — admission layer will then deny everything, which is the
 /// safe direction.
 pub fn total_mem_gb() -> u64 {
-    let body = match fs::read_to_string("/proc/meminfo") {
-        Ok(b) => b,
-        Err(_) => return 0,
-    };
-    for line in body.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            // Format: "MemTotal:       102400000 kB"
-            let kb: u64 = rest
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            return kb / (1024 * 1024); // KiB → GiB, floor
-        }
-    }
-    0
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|body| meminfo_gb(&body, "MemTotal:"))
+        .unwrap_or(0)
+}
+
+/// Read MemAvailable from /proc/meminfo as GiB (floor), for
+/// MEDA_MEMORY_ACCOUNTING=available. `None` when it cannot be read; the
+/// admission layer then denies, the safe direction.
+pub fn mem_available_gb() -> Option<u64> {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|body| meminfo_gb(&body, "MemAvailable:"))
+}
+
+/// The value of `key` in a /proc/meminfo body ("MemTotal:  102400000 kB"),
+/// KiB converted to GiB, floored.
+fn meminfo_gb(body: &str, key: &str) -> Option<u64> {
+    body.lines()
+        .find_map(|line| line.strip_prefix(key))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kb| kb.parse::<u64>().ok())
+        .map(|kb| kb / (1024 * 1024))
 }
 
 /// Number of logical CPUs visible to this process. Uses
@@ -72,6 +79,14 @@ pub fn total_disk_gb(vm_root: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meminfo_gb_reads_total_and_available() {
+        let body = "MemTotal:       65848324 kB\nMemFree:  100 kB\nMemAvailable:   21495808 kB\n";
+        assert_eq!(meminfo_gb(body, "MemTotal:"), Some(62));
+        assert_eq!(meminfo_gb(body, "MemAvailable:"), Some(20));
+        assert_eq!(meminfo_gb("MemTotal: 1 kB\n", "MemAvailable:"), None);
+    }
 
     #[test]
     fn total_disk_gb_measures_partition_before_meda_dirs_exist() {

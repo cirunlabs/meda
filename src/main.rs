@@ -292,8 +292,10 @@ async fn run() -> Result<()> {
         }
         Commands::Serve { port, host } => {
             info!("Starting Meda API server on {}:{}", host, port);
+            // A bad MEDA_MEMORY_ACCOUNTING / MEDA_CPU_OVERCOMMIT stops here.
+            let policy = admission::Policy::from_env().map_err(error::Error::Other)?;
             let config_arc = Arc::new(config);
-            let app = api::create_router(config_arc, &host, port);
+            let app = api::create_router(config_arc, &host, port, policy);
 
             let listener = tokio::net::TcpListener::bind(format!("{}:{}", host, port)).await?;
             info!("API server running on http://{}:{}", host, port);
