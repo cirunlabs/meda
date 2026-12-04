@@ -910,6 +910,209 @@ fn test_cli_run_image_ssh() {
     cleanup_test_env();
 }
 
+// The 48-byte kvm_clock_data cloud-hypervisor saved in a snapshot's
+// state.json, rendered as "clock=.. flags=.. realtime=..", for the log.
+fn snapshot_clock_summary(state_json: &std::path::Path) -> String {
+    let Ok(body) = std::fs::read_to_string(state_json) else {
+        return format!("{}: unreadable", state_json.display());
+    };
+    let top: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let inner = top["snapshot_data"]["state"].as_str().unwrap_or("{}");
+    let vm: serde_json::Value = serde_json::from_str(inner).unwrap();
+    let Some(bytes) = vm["clock"]["Kvm"].as_array() else {
+        return format!("{}: no KVM clock", state_json.display());
+    };
+    let bytes: Vec<u8> = bytes.iter().map(|b| b.as_u64().unwrap() as u8).collect();
+    let u64_at = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+    let flags = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    format!(
+        "{}: clock={} flags={:#x} realtime={}",
+        state_json.display(),
+        u64_at(0),
+        flags,
+        u64_at(16)
+    )
+}
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+fn host_fact(cmd: &str, args: &[&str]) -> String {
+    std::process::Command::new(cmd)
+        .args(args)
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|e| format!("{cmd}: {e}"))
+}
+
+// Run the meda CLI with `args`, failing the test on error, and log how
+// long it took so slow phases show up in the CI log.
+fn meda_timed(args: &[&str]) {
+    let t = std::time::Instant::now();
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+    cmd.args(args);
+    cmd.assert().success();
+    info!(
+        "meda {}: {:.1} s",
+        args.join(" "),
+        t.elapsed().as_secs_f64()
+    );
+}
+
+// Write time of the oldest snapshot under `vms`: the template's, since a
+// clone's state.json is a later copy.
+fn oldest_snapshot_time(vms: &std::path::Path) -> std::time::SystemTime {
+    std::fs::read_dir(vms)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| {
+            std::fs::metadata(e.path().join("snapshot/state.json"))
+                .and_then(|m| m.modified())
+                .ok()
+        })
+        .min()
+        .expect("no snapshot under the VM dir")
+}
+
+// A VM restored from a template snapshot taken a while ago must come up
+// with the host's wall clock, not the time the snapshot was taken.
+#[test]
+#[serial]
+fn test_cli_run_restored_clock() {
+    let temp_dir = setup_test_env();
+    // Without the fix the guest is behind by the snapshot's age when its
+    // clock is read. Building the template's first clone already takes
+    // longer than this minimum, which is twice the 2 s threshold below.
+    let min_age = Duration::from_secs(4);
+
+    meda_timed(&["create-image", "clock-test-image", "--json"]);
+    // The first run builds and snapshots the template.
+    meda_timed(&[
+        "run",
+        "clock-test-image:latest",
+        "--name",
+        "clock-first",
+        "--json",
+    ]);
+    meda_timed(&["delete", "clock-first", "--json"]);
+
+    // Age counts from the template snapshot's write, so the first clone's
+    // restore and delete above already count toward it.
+    let snapshot_at = oldest_snapshot_time(&temp_dir.path().join("vms"));
+    if let Ok(left) = (snapshot_at + min_age).duration_since(std::time::SystemTime::now()) {
+        info!(
+            "waiting {:.1} s more so the template snapshot is {} s old",
+            left.as_secs_f64(),
+            min_age.as_secs()
+        );
+        std::thread::sleep(left);
+    }
+
+    // `meda run` returns once the restored guest answers SSH.
+    meda_timed(&[
+        "run",
+        "clock-test-image:latest",
+        "--name",
+        "clock-vm",
+        "--json",
+    ]);
+    let ip = vm_ip("clock-vm");
+
+    // The guest reads its clock right after a line from the host arrives,
+    // so the host time at sending is the reference, free of SSH setup time.
+    let key = std::path::PathBuf::from(env::var("HOME").unwrap()).join(".meda/ssh/id_ed25519");
+    // Retried until sshd answers, so a broken restore fails on its clock
+    // offset rather than on a connection that came too early.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let (mut session, mut stdout) = loop {
+        let mut session = std::process::Command::new("ssh")
+            .arg("-i")
+            .arg(&key)
+            .args(["-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes"])
+            .args(["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"])
+            .args(["-o", "LogLevel=ERROR", "-o", "ConnectTimeout=2"])
+            // A session that stalls (seen when connecting the moment the
+            // guest resumes) is dropped after ~6 s and retried.
+            .args(["-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=2"])
+            .arg(format!("cirun@{ip}"))
+            .arg("echo ready; read x; date +%s.%N; cat /sys/devices/system/clocksource/clocksource0/current_clocksource; timedatectl show -p NTPSynchronized --value")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdout = std::io::BufReader::new(session.stdout.take().unwrap());
+        let mut ready = String::new();
+        std::io::BufRead::read_line(&mut stdout, &mut ready).unwrap();
+        if ready.trim() == "ready" {
+            break (session, stdout);
+        }
+        session.wait().unwrap();
+        assert!(
+            std::time::Instant::now() < deadline,
+            "ssh to {ip} never succeeded"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let sent = unix_now();
+    std::io::Write::write_all(&mut session.stdin.take().unwrap(), b"go\n").unwrap();
+    let mut out = String::new();
+    std::io::Read::read_to_string(&mut stdout, &mut out).unwrap();
+    assert!(session.wait().unwrap().success(), "ssh to {ip} failed");
+    let mut lines = out.lines();
+    let guest: f64 = lines
+        .next()
+        .and_then(|l| l.trim().parse().ok())
+        .unwrap_or_else(|| panic!("unexpected date output: {out}"));
+    let guest_clocksource = lines.next().unwrap_or("?").trim().to_string();
+    let ntp_synchronized = lines.next().unwrap_or("?").trim().to_string();
+    let offset = guest - sent;
+    let age = sent
+        - snapshot_at
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs_f64();
+
+    let vms = temp_dir.path().join("vms");
+    let mut clocks = Vec::new();
+    for entry in std::fs::read_dir(&vms).unwrap().flatten() {
+        let state = entry.path().join("snapshot/state.json");
+        if state.exists() {
+            clocks.push(snapshot_clock_summary(&state));
+        }
+    }
+    info!(
+        "restored clock: offset={offset:.3} s, snapshot {age:.1} s old; host clocksource={} kernel={} {}; guest clocksource={guest_clocksource} NTPSynchronized={ntp_synchronized}; snapshots: {}",
+        host_fact(
+            "cat",
+            &["/sys/devices/system/clocksource/clocksource0/current_clocksource"]
+        ),
+        host_fact("uname", &["-r"]),
+        host_fact(
+            &format!("{}/cloud-hypervisor", env::var("MEDA_ASSET_DIR").unwrap()),
+            &["--version"]
+        ),
+        clocks.join("; ")
+    );
+
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+    cmd.args(["delete", "clock-vm", "--json"]);
+    cmd.assert().success();
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("meda"));
+    cmd.args(["rmi", "clock-test-image", "--force", "--json"]);
+    cmd.assert().success();
+    cleanup_test_env();
+
+    assert!(
+        offset.abs() <= 2.0,
+        "restored guest clock is off by {offset:.3} s (snapshot {age:.1} s old)"
+    );
+}
+
 // Test that images created from VMs persist customizations
 #[test]
 #[serial]

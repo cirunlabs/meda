@@ -6,6 +6,7 @@ mod config;
 mod error;
 mod gpt;
 mod guest;
+mod guest_clock;
 mod host_capacity;
 mod image;
 mod image_store;
